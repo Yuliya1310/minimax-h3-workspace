@@ -41,7 +41,85 @@ def frames(seconds):
     return f + (5 - f % 17) % 17
 
 
-def video_graph(m, prompt, width, height, seconds, seed, first=None, last=None, extra_loras=(), fast=None):
+RIFE_CKPT = "rife49.pth"   # ComfyUI-Frame-Interpolation downloads it by itself on the first run
+RIFE_RAM_SHARE = 0.5       # the interpolated frames sit in RAM as float32: at most this share of the PC's memory
+
+
+def rife_plan(src_fps, target):
+    """(RIFE multiplier, keep every n-th frame, fps of the result) for "x2" (twice the frames) or "60" (60 fps), None if not reachable."""
+    src = float(src_fps or FPS)
+    if target == "x2":
+        return 2, 1, src * 2
+    if target == "60":
+        ways = [(mul, nth) for mul in range(2, 7) for nth in (1, 2, 3) if mul > nth and abs(src * mul / nth - 60) < 0.6]
+        if ways:
+            mul, nth = min(ways)
+            return mul, nth, 60.0
+    return None
+
+
+def rife_bytes(n_frames, width, height, mul):
+    """RAM the interpolation needs at its peak: the source frames plus all made frames, float32 RGB."""
+    return (n_frames * (mul + 1)) * width * height * 3 * 4
+
+
+def rife_nodes(g, images, src_fps, target, width=0, height=0, prefix="RF"):
+    """Adds the RIFE frame interpolation after `images`; returns (images link, fps of the result, new node ids)."""
+    mul, nth, out = rife_plan(src_fps, target)
+    g[prefix] = {"class_type": "RIFE VFI", "inputs": {
+        "ckpt_name": RIFE_CKPT, "frames": images, "clear_cache_after_n_frames": 10, "multiplier": mul,
+        "fast_mode": True, "ensemble": True, "scale_factor": 0.5 if max(width, height) > 2000 else 1.0}}  # 0.5: advised for 2K-4K frames
+    ids, ref = [prefix], [prefix, 0]
+    if nth > 1:   # e.g. 24 fps -> x5 = 120 fps -> every 2nd frame = 60 fps
+        g[prefix + "S"] = {"class_type": "VHS_SelectEveryNthImage", "inputs": {"images": ref, "select_every_nth": nth, "skip_first_images": 0}}
+        ids.append(prefix + "S")
+        ref = [prefix + "S", 0]
+    return ref, out, ids
+
+
+def rife_graph(video, src_fps, target, width=0, height=0):
+    """«Плавность»: a finished video gets in-between frames (RIFE), the same length and sound, more fps."""
+    g = {"1": {"class_type": "LoadVideo", "inputs": {"file": video}},
+         "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}}}
+    ref, out, ids = rife_nodes(g, ["2", 0], src_fps, target, width, height)
+    g["8"] = {"class_type": "CreateVideo", "inputs": {"images": ref, "audio": ["2", 1], "fps": float(out)}}
+    g["9"] = {"class_type": "SaveVideo", "inputs": {"video": ["8", 0], "filename_prefix": "H3Workspace/smooth", "format": "auto", "format.codec": "auto"}}
+    stages = {"1": "load", "2": "load", "8": "save", "9": "save"} | {i: "decode" for i in ids}
+    return g, stages, out
+
+
+def relay_nodes(g, m, images, seed, detail=0.7, prefix="U"):
+    """RelayVSR x2 after `images` inside another graph; returns (images link, new node ids)."""
+    g[prefix + "3"] = {"class_type": "UNETLoader", "inputs": {"unet_name": m["relayvsr_unet"], "weight_dtype": "default"}}
+    g[prefix + "4"] = {"class_type": "RelayVSRConditioning", "inputs": {"model": [prefix + "3", 0], "images": images}}
+    g[prefix + "5"] = {"class_type": "KSampler", "inputs": {
+        "seed": seed, "steps": 1, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "denoise": 1,
+        "model": [prefix + "3", 0], "positive": [prefix + "4", 0], "negative": [prefix + "4", 0], "latent_image": [prefix + "4", 1]}}
+    g[prefix + "6"] = {"class_type": "VAELoader", "inputs": {"vae_name": m["relayvsr_vae"]}}
+    g[prefix + "7"] = {"class_type": "VSRDecode", "inputs": {"vae": [prefix + "6", 0], "samples": [prefix + "5", 0], "images": images, "detail": detail}}
+    return [prefix + "7", 0], [prefix + c for c in "34567"]
+
+
+def post_video(g, stages, m, seed, smooth=None, upscale=None, width=0, height=0):
+    """«Плавность» and «×2» for any graph that ends in CreateVideo -> SaveVideo (Video studio scenes): RIFE first, then RelayVSR."""
+    for sv in [n for n in g.values() if n.get("class_type") == "SaveVideo"]:
+        cv = g.get(str((sv["inputs"].get("video") or [None])[0]))
+        if not cv or cv.get("class_type") != "CreateVideo":
+            continue
+        ref = cv["inputs"]["images"]
+        if smooth:
+            ref, out, ids = rife_nodes(g, ref, FPS, smooth, width, height, prefix="PRF")
+            cv["inputs"]["fps"] = float(out)
+            stages.update({i: "decode" for i in ids})
+        if upscale is not None:
+            ref, ids = relay_nodes(g, m, ref, seed, upscale, prefix="PU")
+            stages.update({i: "decode" for i in ids})
+        cv["inputs"]["images"] = ref
+        break   # one finished video per graph
+    return g, stages
+
+
+def video_graph(m, prompt, width, height, seconds, seed, first=None, last=None, extra_loras=(), fast=None, smooth=None, upscale=None):
     """MINIMAXH3_FASTvideo_I2V: text / first frame / first + last frame."""
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {
@@ -102,6 +180,14 @@ def video_graph(m, prompt, width, height, seconds, seed, first=None, last=None, 
     stages = {n: "load" for n in ("1", "2", "3", "4", "5", "6", "7")}
     stages.update({n: "encode" for n in ("8", "20", "21", "22", "23")})
     stages.update({"13": "sample", "14": "decode", "15": "decode", "16": "save", "17": "save"})
+    if smooth:   # «Плавность»: in-between frames right after decoding, the sound is the same length
+        ref, out, ids = rife_nodes(g, ["14", 0], FPS, smooth, width, height)
+        g["16"]["inputs"].update(images=ref, fps=float(out))
+        stages.update({i: "decode" for i in ids})
+    if upscale is not None:   # «после генерации → RelayVSR x2»: the finished frames (after RIFE) are enlarged in the same task
+        ref, ids = relay_nodes(g, m, g["16"]["inputs"]["images"], seed, upscale)
+        g["16"]["inputs"]["images"] = ref
+        stages.update({i: "decode" for i in ids})   # "decode", not "sample": its 1 step must not reset the progress bar
     return g, stages
 
 

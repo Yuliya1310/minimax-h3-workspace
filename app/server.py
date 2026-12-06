@@ -2942,6 +2942,113 @@ class App:
         raise web.HTTPBadRequest(text="Для быстрого увеличения нужен ComfyUI версии 0.45.0 или новее: в вашем нет нужной функции. " + how
                                       + " Обычное («Качественнее — SeedVR2») работает и на старой версии.")
 
+    async def rife_status(self):
+        """{'rife': has «RIFE VFI», 'vhs': has VHS_SelectEveryNthImage (needed for 60 fps)}; None when ComfyUI does not answer."""
+        out = {}
+        try:
+            for key, node in (("rife", "RIFE%20VFI"), ("vhs", "VHS_SelectEveryNthImage")):
+                _, oi = await self.comfy_json("GET", "/object_info/" + node, timeout=aiohttp.ClientTimeout(total=15))
+                out[key] = bool(oi)
+        except Exception:
+            return None
+        return out
+
+    async def need_rife_node(self, target):
+        """«Плавность» uses the custom node pack ComfyUI-Frame-Interpolation (RIFE): explain how to install it instead of a node error."""
+        st = await self.rife_status()
+        if st is None:
+            return   # ComfyUI does not answer: the usual error will tell
+        if not st["rife"]:
+            raise web.HTTPBadRequest(text="Для «Плавности» нужен узел ComfyUI-Frame-Interpolation (RIFE). Установите его через ComfyUI-Manager "
+                                          "(поиск: Frame Interpolation) или командой git clone https://github.com/Fannovel16/ComfyUI-Frame-Interpolation "
+                                          "в папке custom_nodes вашего ComfyUI, затем запустите там install.py его Python'ом и перезапустите ComfyUI. "
+                                          "Модель RIFE (около 20 МБ) скачается сама при первом запуске.")
+        if target == "60" and not st["vhs"]:
+            raise web.HTTPBadRequest(text="Для 60 fps нужен ещё узел ComfyUI-VideoHelperSuite. Выберите 48 fps или установите VideoHelperSuite через ComfyUI-Manager.")
+
+    async def post_options(self, form, n_frames, width, height):
+        """«Плавность» / «×2 RelayVSR» asked by a page for a generated clip: checks nodes, models and memory; (smooth, upscale detail, out fps)."""
+        if self.rh():   # cloud generation: RunningHub has no RIFE / RelayVSR of the user's ComfyUI
+            return None, None, None
+        smooth = form.get("smooth") if form.get("smooth") in ("x2", "60") else None
+        upscale = None
+        if smooth:
+            await self.need_rife_node(smooth)
+            await self.need_rife_ram(n_frames, width, height, wf.FPS, smooth)
+        out_fps = wf.rife_plan(wf.FPS, smooth)[2] if smooth else float(wf.FPS)
+        if form.get("upscale") == "relay":
+            await self.need_models("relayvsr")
+            await self.need_relay_node()
+            secs = n_frames / wf.FPS
+            if width * height * secs * out_fps / wf.FPS > wf.RELAY_PIXEL_SECONDS:   # the whole clip is enlarged in memory at once
+                ok = wf.RELAY_PIXEL_SECONDS / (width * height * out_fps / wf.FPS)
+                raise web.HTTPBadRequest(text=f"Увеличение ×2 в том же задании: сцена слишком длинная. При {width}×{height}"
+                                              + (f" и {out_fps:g} fps" if smooth else "") + f" можно до {int(ok)} с (а здесь {secs:.0f} с). "
+                                              + "Сделайте сцену короче" + (", выберите 24 fps" if smooth else "") + " или увеличьте готовый ролик потом.")
+            try:
+                upscale = min(1.0, max(0.0, float(form.get("up_detail", 0.7))))
+            except ValueError:
+                upscale = 0.7
+        return smooth, upscale, (out_fps if smooth else None)
+
+    async def with_post(self, form, graph, stages, seconds, width, height, seed, meta):
+        """Adds «Плавность» / «×2» (if the page asked) to a finished-video graph and notes it in the Library entry."""
+        if self.rh() or not (form.get("smooth") or form.get("upscale")):
+            return meta
+        smooth, up, out_fps = await self.post_options(form, wf.frames(seconds), width, height)
+        wf.post_video(graph, stages, self.model_names, seed, smooth, up, width, height)
+        meta["sub"] = meta.get("sub", "") + self.post_sub(out_fps, up)
+        if out_fps:
+            meta["fps"] = out_fps
+        return meta
+
+    @staticmethod
+    def post_sub(out_fps, upscale):
+        return (f" · {out_fps:g} fps" if out_fps else "") + (" · ×2 RelayVSR" if upscale is not None else "")
+
+    async def h_rife_check(self, req):
+        st = await self.rife_status()
+        return web.json_response(st or {"rife": False, "vhs": False, "offline": True})
+
+    async def need_rife_ram(self, n_frames, width, height, src_fps, target):
+        """The made frames are kept in RAM as a whole: refuse in plain words before ComfyUI runs out of memory."""
+        plan = wf.rife_plan(src_fps, target)
+        if not plan:
+            raise web.HTTPBadRequest(text=f"Из {src_fps:g} fps ровно 60 fps не получить. Выберите «×2» ({src_fps * 2:g} fps).")
+        try:
+            total = float(((await self.system_stats()).get("system") or {}).get("ram_total") or 0)
+        except Exception:
+            total = 0.0
+        need = wf.rife_bytes(n_frames, width, height, plan[0])
+        if total and n_frames and need > total * wf.RIFE_RAM_SHARE:
+            raise web.HTTPBadRequest(text=f"Для «Плавности» этому видео нужно около {need / 1024 ** 3:.0f} ГБ оперативной памяти, а у компьютера "
+                                          f"{total / 1024 ** 3:.0f} ГБ. " + ("Выберите 48 fps вместо 60 или " if target == "60" else "")
+                                          + "возьмите видео короче или меньшего размера (сначала «Плавность», потом увеличение).")
+        return plan
+
+    @staticmethod
+    def probe_video(content, suffix):
+        """(fps, frames, width, height) of a video given as bytes; zeros when it cannot be read."""
+        import tempfile
+        import cv2
+        fd, tmp = tempfile.mkstemp(suffix=suffix or ".mp4")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            cap = cv2.VideoCapture(tmp)
+            try:
+                return (float(cap.get(cv2.CAP_PROP_FPS) or 0), int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0),
+                        int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
+            finally:
+                cap.release()
+        except Exception:
+            return 0.0, 0, 0, 0
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
     async def h_upscale(self, req):
         """Improve the quality of a finished video or picture from the library (SeedVR2), the sound stays."""
         peek = await req.json()
@@ -2950,6 +3057,8 @@ class App:
         dlss = peek.get("engine") == "dlss"
         if dlss:
             await self.need_dlss_node((self.library.get(peek.get("id", "")) or {}).get("kind") == "image")
+        elif peek.get("engine") == "rife":
+            await self.need_rife_node(str(peek.get("scale")))
         else:
             await self.need_models("relayvsr" if relay else "upscale")
         if relay:
@@ -3063,6 +3172,8 @@ class App:
         soft = form.get("method") == "soft2k"
         if form.get("engine") == "dlss":
             await self.need_dlss_node(pic)
+        elif form.get("engine") == "rife":
+            await self.need_rife_node(form.get("scale", ""))
         else:
             await self.need_models("relayvsr" if relay else "upscale")
         if relay:
@@ -3078,12 +3189,14 @@ class App:
     async def _upscale_core(self, body, item, content, suffix, relay, soft):
         pic = item.get("kind") == "image"
         dlss = body.get("engine") == "dlss"
+        if body.get("engine") == "rife":
+            return await self._smooth_core(body, item, content, suffix)
         if relay:
             if pic:
                 raise web.HTTPBadRequest(text="Быстрое увеличение работает только для видео. Для изображения выберите SeedVR2.")
             try:
                 w0, h0 = (int(x) for x in str(item.get("res", "")).split("×"))
-                secs = float(item.get("len") or 0)
+                secs = float(item.get("len") or 0) * float(item.get("fps") or wf.FPS) / wf.FPS   # a smoothed (48/60 fps) clip has more frames
             except ValueError:
                 w0 = h0 = 0; secs = 0.0
             if w0 and secs and w0 * h0 * secs > wf.RELAY_PIXEL_SECONDS:   # decoded in memory as a whole: longer clips do not fit
@@ -3147,7 +3260,38 @@ class App:
         return await self.queue(graph, stages, {
             "mode": "upscale", "sub": "Быстрое увеличение ×2 (RelayVSR)" if relay else f"Увеличение ×{body.get('scale', '1.5')}", "prompt": item.get("prompt", "") or "Увеличение",
             "aspect": item.get("aspect", ""), "q": item.get("q", ""), "len": item.get("len", 0.0), "res": res, "seed": seed,
-            "src": item.get("id", ""), "src_file": src_file})
+            "src": item.get("id", ""), "src_file": src_file, **({"fps": item["fps"]} if item.get("fps") else {})})
+
+    async def _smooth_core(self, body, item, content, suffix):
+        """«Плавность»: RIFE in-between frames for a finished video (x2 or up to 60 fps), length and sound stay."""
+        if item.get("kind") == "image":
+            raise web.HTTPBadRequest(text="«Плавность» работает только для видео.")
+        target = "60" if str(body.get("scale")) == "60" else "x2"
+        fps, n, w, h = await asyncio.to_thread(self.probe_video, content, suffix)
+        if not w:
+            try:
+                w, h = (int(x) for x in str(item.get("res", "")).split("×"))
+            except ValueError:
+                w = h = 0
+        fps = fps if 5 <= fps <= 121 else float(item.get("fps") or wf.FPS)
+        if fps >= 59:
+            raise web.HTTPBadRequest(text=f"У этого видео уже {fps:g} fps: делать его плавнее не нужно.")
+        n = n or round(float(item.get("len") or 0) * fps)
+        await self.need_rife_ram(n, w, h, fps, target)
+        data = aiohttp.FormData()
+        data.add_field("image", content, filename=f"h3s_{uuid.uuid4().hex[:8]}{suffix or '.mp4'}", content_type="video/mp4")
+        data.add_field("subfolder", "h3studio")
+        data.add_field("type", "input")
+        status, res = await self.comfy_json("POST", "/upload/image", data=data)
+        if status != 200:
+            raise web.HTTPBadGateway(text="Не удалось передать файл в ComfyUI")
+        video = f'{res["subfolder"]}/{res["name"]}' if res.get("subfolder") else res["name"]
+        graph, stages, out = wf.rife_graph(video, fps, target, w, h)
+        return await self.queue(graph, stages, {
+            "mode": "upscale", "sub": f"Плавность: {out:g} fps (RIFE)", "prompt": item.get("prompt", "") or "Плавность",
+            "aspect": item.get("aspect", ""), "q": item.get("q", ""), "len": item.get("len", 0.0), "res": item.get("res", "") or (f"{w}×{h}" if w else ""),
+            "seed": 0, "fps": out, "src": item.get("id", ""),
+            "src_file": {"filename": res["name"], "subfolder": res.get("subfolder", ""), "type": "input"}})
 
     async def h_generate_krea(self, req):
         form, _, seed = await self.read_image_form(req)
@@ -3515,13 +3659,38 @@ class App:
                 raise web.HTTPBadRequest(text="Для быстрого режима нужен файл Turbo-SLA (около 2 ГБ). Нажмите «Скачать» под переключателем «Режим генерации» "
                                               "или выберите «Нормальное качество».")
             fast = self.model_names["sla_lora"]
-        graph, stages = wf.video_graph(self.model_names, prompt, width, height, seconds, seed, first, last, self.custom_loras("video"), fast)
+        smooth = form.get("smooth") if form.get("smooth") in ("x2", "60") and not self.rh() else None   # «Плавность»: 48 or 60 fps by RIFE
+        if smooth:
+            await self.need_rife_node(smooth)
+            await self.need_rife_ram(wf.frames(seconds), width, height, wf.FPS, smooth)
+        upscale = None
+        if form.get("upscale") == "relay" and not self.rh():   # «После генерации → увеличить ×2 (RelayVSR)»
+            await self.need_models("relayvsr")
+            await self.need_relay_node()
+            fps_k = (wf.rife_plan(wf.FPS, smooth)[2] / wf.FPS) if smooth else 1.0
+            if width * height * seconds * fps_k > wf.RELAY_PIXEL_SECONDS:   # the whole clip is enlarged in memory at once
+                ok = wf.RELAY_PIXEL_SECONDS / (width * height * fps_k)
+                raise web.HTTPBadRequest(text=f"Увеличение ×2 сразу после генерации: ролик слишком длинный. При {width}×{height}"
+                                              + (f" и {wf.rife_plan(wf.FPS, smooth)[2]:g} fps" if smooth else "")
+                                              + f" можно не больше {int(ok)} с (у вас {seconds:g} с). Сделайте ролик короче"
+                                              + (", выберите 24 fps" if smooth else "") + " или увеличьте потом отдельно.")
+            try:
+                upscale = min(1.0, max(0.0, float(form.get("up_detail", 0.7))))
+            except ValueError:
+                upscale = 0.7
+        graph, stages = wf.video_graph(self.model_names, prompt, width, height, seconds, seed, first, last, self.custom_loras("video"), fast, smooth, upscale)
         sub = "Зацикленное видео" if loop else "Кадр → кадр" if last else "Изображение → видео" if first else "Текст → видео"
         if fast:
             sub += " · быстрый черновик"
+        out_fps = wf.rife_plan(wf.FPS, smooth)[2] if smooth else None
+        if out_fps:
+            sub += f" · {out_fps:g} fps"
+        k = 2 if upscale is not None else 1
+        if k == 2:
+            sub += " · ×2 RelayVSR"
         return await self.queue(graph, stages, {
             "mode": "video", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality,
-            "len": seconds, "res": f"{width}×{height}", "seed": seed})
+            "len": seconds, "res": f"{width * k}×{height * k}", "seed": seed, **({"fps": out_fps} if out_fps else {})})
 
     async def h_generate_lipsync(self, req):
         await self.need_models("lipsync")
@@ -3841,9 +4010,9 @@ class App:
                                      steps, ref_size, extra, pika)
         sub = f"{len(images)} карт." + (f", {len(videos)} видео" if videos else "") + (f", {len(audios)} аудио" if audios else "") \
             + f" · {steps} шагов" + (" · Pika" if pika else "")
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "refs", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed, "steps": steps, "ref_size": ref_size})
+            "res": f"{width}×{height}", "seed": seed, "steps": steps, "ref_size": ref_size}))
 
     async def long_source(self, item_id, uploaded, first_sec):
         """A video the user already has (from the library, or a file from the computer) to continue from: put it into ComfyUI and
@@ -4312,8 +4481,13 @@ class App:
             name = studio_video_name(k, draft=draft, test=test)
             tag_studio_outputs(graph, project, name)
             plan = wf.long_plan([sc[1] for sc in scenes], cont_first=bool(cont) or form.get("src_project") == "1", fresh=fresh)
+            post_fps = post_up = None
+            if not draft and not test:   # «Плавность» / «×2»: only for the good-quality scenes (a draft or a size test stays plain)
+                n_out = plan[k]["total"] - (plan[k]["ov"] if k and not fresh[k] else 0)   # the overlap with the previous scene is cut off before saving
+                smooth, post_up, post_fps = await self.post_options(form, n_out, width, height)
+                wf.post_video(graph, stages, models, seed, smooth, post_up, width, height)
             anchored = bool(end_state) and wf.can_anchor(plan[k]["total"], 0 if ((k == 0 and not cont) or (k < len(fresh) and fresh[k])) else plan[k]["ov"], plan[k + 1]["ov"])
-            sub = f"сцена {k + 1} из {len(scenes)}" + (" · музыка" if audio else " · звук от модели")
+            sub = f"сцена {k + 1} из {len(scenes)}" + (" · музыка" if audio else " · звук от модели") + self.post_sub(post_fps, post_up)
             return await self.queue(graph, stages, {
                 "mode": "long", "sub": sub + (" · черновик" if draft else f" · проба {width}×{height}" if test else ""), "prompt": scenes[k][0], "aspect": aspect, "q": quality,
                 "len": round((plan[k]["total"] - plan[k]["ov"]) / wf.FPS, 1), "res": f"{width}×{height}", "seed": seed,
@@ -4326,7 +4500,11 @@ class App:
         tag_studio_outputs(graph, project, name)
         run = re.sub(r"[^A-Za-z0-9]", "", form.get("run", ""))[:32]
         total = wf.long_plan([sc[1] for sc in scenes], fresh=fresh)[-1]["acc"] / wf.FPS
-        sub = f"{len(scenes)} сцен · {len(images)} карт." + (", музыка" if audio else ", звук от модели") + (" · черновик" if draft else "")
+        post_fps = post_up = None
+        if not draft:   # the whole video in one file: «Плавность» / «×2» over all of it (memory permitting)
+            smooth, post_up, post_fps = await self.post_options(form, round(total * wf.FPS), width, height)
+            wf.post_video(graph, stages, models, seed, smooth, post_up, width, height)
+        sub = f"{len(scenes)} сцен · {len(images)} карт." + (", музыка" if audio else ", звук от модели") + (" · черновик" if draft else "") + self.post_sub(post_fps, post_up)
         meta = {"mode": "long", "sub": sub, "prompt": "\n\n".join(sc[0] for sc in scenes), "aspect": aspect, "q": quality,
                 "len": round(total, 1), "res": f"{width}×{height}", "seed": seed,
                 **({**project_meta, "studio_video_name": name} if project else {})}
@@ -6126,9 +6304,9 @@ class App:
         graph, stages = wf.actor_graph(self.model_names, wf.lipsync_prompt(prompt, len(images), int(form.get("_nown") or 0)), width, height, seconds, seed,
                                        images, audios, realism, self.custom_loras("actor"), videos)
         sub = f"{len(images)} карт." + (f", голос ({len(audios)})" if audios else ", без голоса") + " · 10 шагов"
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "actor", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed})
+            "res": f"{width}×{height}", "seed": seed}))
 
     async def h_generate_swap(self, req):
         """Preset «Замена персонажа»: one video + up to two character pictures, the app writes the prompt."""
@@ -6190,10 +6368,10 @@ class App:
             snd = form.get("sound") if form.get("sound") in ("original", "lock", "model") else "original"
             graph, stages = wf.swap_graph(names, text, width, height, seconds, seed, images, videos[0], loras, pika, snd,
                                              small_ref=form.get("small_ref") == "1")
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "swap", "sub": "Замена персонажа" + (f", планов: {len(shots)}" if shots else (f" ({len(images)})" if len(images) > 1 else "")) + (" · Pika" if pika else ""),
             "prompt": prompt or whos[0], "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed})
+            "res": f"{width}×{height}", "seed": seed}))
 
     async def action_setup(self):
         """What the original action workflow needs and what this ComfyUI has."""
@@ -6251,9 +6429,9 @@ class App:
             req_inputs = [k for k in (s["refiner_def"]["input"].get("required") or {}) if k != "sigmas"]
             graph["13"]["inputs"] = {"sigmas": ["10", 0], **dict(zip(req_inputs, [1, 0.7, 0.0, "cosine"]))}
         sub = ("точная копия workflow" if s["faithful"] else "упрощённая схема") + f" · {len(images)} карт."
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "action", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed, "faithful": s["faithful"]})
+            "res": f"{width}×{height}", "seed": seed, "faithful": s["faithful"]}))
 
     # ---------- audio: voice / music separation (MelBand RoFormer through ComfyUI) ----------
 
@@ -8098,6 +8276,7 @@ def build_app(comfy_override=None):
         *dlss_setup.routes(state),
         web.post("/api/upscale", state.h_upscale),
         web.post("/api/upscale_file", state.h_upscale_file),
+        web.get("/api/rife_check", state.h_rife_check),
         web.post("/api/grain", state.h_grain),
         web.get("/api/td/info", state.h_td_info),
         web.post("/api/td/install", state.h_td_install),

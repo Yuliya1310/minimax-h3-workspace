@@ -3553,6 +3553,8 @@ const vPrev = previewPanel($('#vPreview'), V, {
       const rmF = vRm && !$('#dFirst')._file ? vRm.files()[0] : null;   // no first frame of its own: the first picture of the chosen card
       if ($('#dFirst')._file || rmF) fd.append('first', $('#dFirst')._file || rmF);
       fd.append('accel', V.accel === 'sla' && !RHV.on ? 'sla' : '');
+      if (V.smooth && !RHV.on) fd.append('smooth', V.smooth);
+      if (V.up && !RHV.on) { fd.append('upscale', 'relay'); fd.append('up_detail', String((Number.isFinite(+V.upDetail) && V.upDetail != null ? +V.upDetail : 70) / 100)); }
       if (RHV.on) { fd.append('wf', rhWf('video')); fd.append('instance', RHC.instance); }
       const loop = $('#vLoop').checked && ($('#dFirst')._file || rmF);
       if (loop) fd.append('loop', '1');
@@ -3564,10 +3566,17 @@ const vPrev = previewPanel($('#vPreview'), V, {
   onDone: item => addToLib(item),
 });
 $('#vLoop').onchange = () => { $('#dLast').style.opacity = $('#vLoop').checked ? .4 : ''; vPrev(); };
-const vUpd = paramsCard($('#vParams'), V, { n: 3, duration: true, onChange: () => { vAccUpd(); vPrev(); vMode(); },
+const vUpd = paramsCard($('#vParams'), V, { n: 3, duration: true, onChange: () => { vAccUpd(); vSmUpd(); vPrev(); vMode(); },
   extraRow: `<div class="row"><div class="row-l">Режим генерации</div>
     <div class="seg v-accel" style="grid-template-columns:1fr 1fr"><button type="button" data-ac="normal">✨ Нормальное качество<small>для готового видео · 8 шагов</small></button><button type="button" data-ac="sla">⚡ Быстрый черновик<small>только для пробы · качество хуже</small></button></div>
-    <div class="hint v-achint" hidden></div><div class="hint v-acnow" style="margin-top:6px"></div></div>` });
+    <div class="hint v-achint" hidden></div><div class="hint v-acnow" style="margin-top:6px"></div></div>
+    <div class="row v-smrow"><div class="row-l">Плавность (fps)</div>
+    <div class="seg v-smooth" style="grid-template-columns:1fr 1fr 1fr"><button type="button" data-sm="">24 fps<small>как делает модель</small></button><button type="button" data-sm="x2">48 fps<small>RIFE ×2 · плавно</small></button><button type="button" data-sm="60">60 fps<small>RIFE · дольше</small></button></div>
+    <div class="hint v-smhint" style="margin-top:6px"></div></div>
+    <div class="row v-uprow"><div class="row-l">После генерации</div>
+    <label class="cw-chk" style="cursor:pointer"><input type="checkbox" class="v-up"> <span><b>Увеличить ×2 (RelayVSR)</b> — сразу в том же задании, на выходе готовый ролик <small class="v-upres" style="color:var(--muted)"></small></span></label>
+    <label class="v-updet" style="display:block;font-size:13px;margin-top:8px"><b>Детали: <span class="v-updetv">70</span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" class="v-updetr" min="0" max="100" step="5" value="70" style="width:100%"></label>
+    <div class="hint v-uphint" style="margin-top:6px"></div></div>` });
 $('#vParams .card-h').after($('#vParams .v-accel').closest('.row'));   // the choice of the mode is the first thing in the settings
 function vAccUpd() {
   $$('.v-accel button').forEach(b => b.classList.toggle('on', (b.dataset.ac === 'sla') === (V.accel === 'sla')));
@@ -3591,6 +3600,34 @@ $('#vParams').addEventListener('click', e => {
   V.accel = b.dataset.ac; vAccUpd(); vAccCheck(); vPrev();
 });
 vAccUpd(); vAccCheck();
+function vSmUpd(check) {   // «Плавность»: the model always makes 24 fps; 48 / 60 fps come from in-between frames (RIFE) added after decoding
+  if (!['', 'x2', '60'].includes(V.smooth || '')) V.smooth = '';
+  $$('.v-smooth button').forEach(b => b.classList.toggle('on', b.dataset.sm === (V.smooth || '')));
+  vUpUpd();
+  const h = $('.v-smhint'); if (!h) return;
+  h.innerHTML = !V.smooth ? 'Модель MiniMax H3 делает 24 кадра в секунду. 48 и 60 fps — это дорисованные промежуточные кадры, скорость движения та же.'
+    : 'После генерации добавятся промежуточные кадры (узел ComfyUI-Frame-Interpolation): +' + (V.smooth === '60' ? '1–3 мин' : 'полминуты–минута') + ' к ролику. Оперативной памяти нужно больше.';
+  if (V.smooth && check) fetch('/api/rife_check').then(r => r.json()).then(rf => {
+    if (!rf.rife) h.innerHTML = '<b style="color:var(--pink)">В вашем ComfyUI нет узла RIFE.</b> Установите ComfyUI-Frame-Interpolation через ComfyUI-Manager (поиск «Frame Interpolation») и перезапустите ComfyUI.';
+    else if (V.smooth === '60' && !rf.vhs) h.innerHTML = '<b style="color:var(--pink)">Для 60 fps нужен ещё узел ComfyUI-VideoHelperSuite.</b> Или выберите 48 fps.';
+  }).catch(() => {});
+}
+$('#vParams').addEventListener('click', e => { const b = e.target.closest('.v-smooth button'); if (!b) return; V.smooth = b.dataset.sm; vSmUpd(true); vPrev(); });
+function vUpUpd() {   // «После генерации → ×2 RelayVSR»: the whole clip is enlarged in memory, so it has a length limit (as in «Увеличить»)
+  const cb = $('#vParams .v-up'); if (!cb) return;
+  cb.checked = !!V.up;
+  const det = Number.isFinite(+V.upDetail) && V.upDetail !== '' && V.upDetail != null ? Math.min(100, Math.max(0, +V.upDetail)) : 70;
+  $('#vParams .v-updet').hidden = !V.up; $('#vParams .v-updetr').value = det; $('#vParams .v-updetv').textContent = det;
+  const [w, h] = V.cw && V.ch ? [r32(+V.cw), r32(+V.ch)] : resFor(V.aspect, V.q), k = V.smooth === '60' ? 2.5 : V.smooth ? 2 : 1;
+  $('#vParams .v-upres').textContent = `· ${w * 2}×${h * 2}`;
+  const maxS = Math.floor(16 * 1376 * 768 / (w * h * k)), hint = $('#vParams .v-uphint');
+  if (!V.up) { hint.textContent = 'Можно и потом: «Увеличить» у готового видео в Библиотеке.'; return; }
+  hint.innerHTML = V.dur > maxS ? `<b style="color:var(--pink)">Ролик слишком длинный для увеличения в одном задании:</b> при ${w}×${h}${k > 1 ? ' и ' + (k === 2 ? 48 : 60) + ' fps' : ''} можно до ${maxS} с. Сократите длительность${k > 1 ? ' или выберите 24 fps' : ''}.`
+    : `Плавность (если выбрана) делается до увеличения: так быстрее и нужно меньше памяти.`;
+}
+$('#vParams').addEventListener('change', e => { if (!e.target.classList.contains('v-up')) return; V.up = e.target.checked; vUpUpd(); vPrev(); });
+$('#vParams').addEventListener('input', e => { if (!e.target.classList.contains('v-updetr')) return; V.upDetail = +e.target.value; $('#vParams .v-updetv').textContent = e.target.value; });
+vSmUpd(true);
 function vMode() {
   $('#vMode').textContent = 'Режим: ' + (V.first && V.last ? 'видео между двумя кадрами' : V.first ? 'изображение → видео' : 'видео по тексту');
   $('#dLast').classList.toggle('disabled', !V.first);
@@ -3671,7 +3708,7 @@ document.addEventListener('rhgpu', () => lPrev());
 function rhVidOn(on) {   // «Облако RunningHub» → Fast Video: the same page, the task goes to RunningHub
   RHV.on = on; $('#rhVidConn').hidden = !on; const mv = $('#view-video .mdl-pick'); if (mv) mv.hidden = on;
   const graphSettings = $('#view-video .studio-settings'); if (graphSettings) graphSettings.hidden = on;
-  $$('#vParams .v-accel').forEach(b => { const r = b.closest('.row'); if (r) r.hidden = on; });   // «Быстрый черновик» (Turbo-SLA) is not in the RunningHub workflow
+  $$('#vParams .v-accel, #vParams .v-smooth, #vParams .v-up').forEach(b => { const r = b.closest('.row'); if (r) r.hidden = on; });   // «Быстрый черновик» (Turbo-SLA) and «Плавность» are not in the RunningHub workflow
   $('#view-video h1').textContent = on ? 'Image-to-Video · RunningHub' : 'Image-to-Video';
   if (on) rhLoadConn().then(() => mountRhConn($('#rhVidConn'), 'video'));
   vPrev();
@@ -7044,6 +7081,22 @@ function makeRefMode(cfg) {
         pv.style.margin = '0'; pv.lastChild.textContent = ' Показывать, как получается, во время расчёта';
         const pvRow = mk('row', ''); pvRow.append(pv);
         colR.append(accRow, pvRow);
+        if (!cfg.rh && !cfg.kind) {   // «Плавность» and «×2» for every good-quality scene (the same as in Image-to-Video); remembered for all projects
+          let P = {}; try { P = JSON.parse(localStorage.getItem('h3-studio-post') || '{}') || {}; } catch {}
+          root._post = { smooth: ['', 'x2', '60'].includes(P.smooth) ? P.smooth : '', up: !!P.up, det: Number.isFinite(+P.det) ? Math.min(100, Math.max(0, +P.det)) : 70 };
+          const pr = mk('row', '<div class="row-l">Плавность и ×2</div>');
+          pr.insertAdjacentHTML('beforeend', `<div class="seg st-sm" style="display:inline-grid;grid-template-columns:auto auto auto;margin:0;width:auto">${[['', '24 fps'], ['x2', '48 fps'], ['60', '60 fps']].map(([v, t]) => `<button type="button" data-sm="${v}" style="padding:5px 12px;font-size:12.5px">${t}</button>`).join('')}</div>`
+            + `<label class="hint" style="display:flex;gap:8px;align-items:center;margin:8px 0 0;cursor:pointer"><input type="checkbox" class="st-up"> Увеличить ×2 (RelayVSR) в том же задании</label>`
+            + `<label class="hint st-det" style="display:block;margin-top:6px">Детали: <b class="st-detv"></b>%<input type="range" class="st-detr" min="0" max="100" step="5" style="width:100%"></label>`
+            + `<div class="hint st-posth" style="font-size:12px;margin-top:4px">Делается для каждой сцены в «Хорошем качестве» (не в черновике и не в пробе). «Собрать весь ролик» склеит их как обычно.</div>`);
+          const save = () => { try { localStorage.setItem('h3-studio-post', JSON.stringify(root._post)); } catch {} };
+          const paint = () => { const p = root._post; $$('.st-sm button', pr).forEach(b => b.classList.toggle('on', b.dataset.sm === p.smooth)); $('.st-up', pr).checked = p.up; $('.st-det', pr).hidden = !p.up; $('.st-detr', pr).value = p.det; $('.st-detv', pr).textContent = p.det;
+            const lim = p.smooth === '60' ? '6' : p.smooth ? '8' : '17'; $('.st-posth', pr).textContent = 'Делается для каждой сцены в «Хорошем качестве» (не в черновике и не в пробе). «Собрать весь ролик» склеит их как обычно.' + (p.up ? ` С ×2 при 736×1280 сцена — до ~${lim} с: длиннее не влезет в память.` : ''); };
+          pr.addEventListener('click', e => { const b = e.target.closest('.st-sm button'); if (!b) return; root._post.smooth = b.dataset.sm; save(); paint(); });
+          pr.addEventListener('change', e => { if (e.target.classList.contains('st-up')) { root._post.up = e.target.checked; save(); paint(); } });
+          pr.addEventListener('input', e => { if (e.target.classList.contains('st-detr')) { root._post.det = +e.target.value; $('.st-detv', pr).textContent = e.target.value; save(); } });
+          colR.append(pr); paint();
+        }
       }
       if (!cfg.rh) {   // chosen before the start: it holds for every scene of the video
         const naRow = mk('row', '<div class="row-l">Смена плана</div>'), na = document.createElement('label'); na.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:12.5px;cursor:pointer';
@@ -8291,8 +8344,10 @@ function makeRefMode(cfg) {
         }
         if (cfg.scenes && root._mode !== 'parts') { fd.append('run', root._run); if (root._q === 'draft') fd.append('draft', '1'); if ($('.lm-acc .on', root)?.dataset.x === 'old') fd.append('accel', 'old'); }
         if (cfg.scenes && cfg.kind) { fd.append('kind', cfg.kind); fd.delete('draft'); fd.delete('accel'); fd.append('apika', root._apika?.() ? '1' : '0'); fd.append('amodel', S.amodel || 'sing'); loraForm(S, fd); }
+        if (cfg.scenes && !cfg.rh && !cfg.kind && root._post) { if (root._post.smooth) fd.append('smooth', root._post.smooth); if (root._post.up) { fd.append('upscale', 'relay'); fd.append('up_detail', String(root._post.det / 100)); } }
         if (cfg.scenes) { if (cfg.clip && !cfg.rh) loraForm(S, fd); fd.append('preview', $('.lm-prev', root)?.checked === false ? '0' : '1'); fd.append('scenes', JSON.stringify(sceneList().map(s => ({ ...s, prompt: rmApply(s.prompt) })))); $$('.sc', root).forEach((c, i) => { c._files.forEach((f, j) => fd.append(`simg${i}_${j}`, f)); if (c._voice && !trackGen()) fd.append(`svoice${i}`, c._voice, c._voice.name); (c._samp || []).forEach((x, j) => { fd.append(`samp${i}_${j}`, x.f, x.f.name); fd.append(`samplab${i}_${j}`, x.lab || ''); }); }); fd.append('start', $('.lm-start', root).value || '0'); fd.append('vocals', root._snd === 'own' && $('.lm-vocals', root).checked ? '1' : '0'); if (cfg.clip && !cfg.rh && root._mode === 'parts' && root._lastTag && !root._lastTag.test) { const qc = $$('.sc', root)[root._lastTag.k]; fd.append('quiet', qc && qc._tags && qc._tags.has('sing') ? '0' : '1'); } }
         else { loraForm(S, fd); if (cfg.mode === 'action') fd.append('preview', S.preview === false ? '0' : '1'); }
+        if (!cfg.rh && !cfg.scenes && root._post) { if (root._post.smooth) fd.append('smooth', root._post.smooth); if (root._post.up) { fd.append('upscale', 'relay'); fd.append('up_detail', String(root._post.det / 100)); } }
         if (cfg.rh && cfg.scenes && !cfg.kind) { fd.append('apika', $('.lm-acc .on', root)?.dataset.x === 'old' ? '0' : '1'); fd.append('amodel', 'sing'); fd.append('card', cfg.rhCard); loraForm(S, fd); }
         seedForm(S, fd);
         if (cfg.rh) { fd.append('rh_accel', S.rhAccel ? '1' : '0'); fd.append('steps', S.steps); fd.append('wf', rhWf(cfg.rhCard)); fd.append('instance', RHC.instance); }
@@ -8401,6 +8456,30 @@ function makeRefMode(cfg) {
     },
   });
   root._upd = upd;
+  if (!cfg.rh && !cfg.scenes && $('.rm-params', root)) {   // «Плавность» and «×2» after generation (as in Image-to-Video); remembered per page
+    const pk = 'h3-post-' + cfg.mode; let P = {}; try { P = JSON.parse(localStorage.getItem(pk) || '{}') || {}; } catch {}
+    root._post = { smooth: ['', 'x2', '60'].includes(P.smooth) ? P.smooth : '', up: !!P.up, det: Number.isFinite(+P.det) ? Math.min(100, Math.max(0, +P.det)) : 70 };
+    const pr = document.createElement('div'); pr.className = 'row rm-post';
+    pr.innerHTML = '<div class="row-l">Плавность (fps)</div>'
+      + `<div class="seg rm-sm" style="grid-template-columns:1fr 1fr 1fr">${[['', '24 fps', 'как делает модель'], ['x2', '48 fps', 'RIFE ×2 · плавно'], ['60', '60 fps', 'RIFE · дольше']].map(([v, t, sm]) => `<button type="button" data-sm="${v}">${t}<small>${sm}</small></button>`).join('')}</div>`
+      + `<label class="cw-chk" style="margin-top:10px;cursor:pointer"><input type="checkbox" class="rm-up"> <span><b>Увеличить ×2 (RelayVSR)</b> — сразу в том же задании <small class="rm-upres" style="color:var(--muted)"></small></span></label>`
+      + `<label class="rm-det" style="display:block;font-size:13px;margin-top:8px"><b>Детали: <span class="rm-detv"></span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" class="rm-detr" min="0" max="100" step="5" style="width:100%"></label>`
+      + '<div class="hint rm-posth" style="margin-top:6px"></div>';
+    const save = () => { try { localStorage.setItem(pk, JSON.stringify(root._post)); } catch {} };
+    const paint = () => {
+      const p = root._post, [w, h] = S.cw && S.ch ? [r32(+S.cw), r32(+S.ch)] : resFor(S.aspect, S.q), k = p.smooth === '60' ? 2.5 : p.smooth ? 2 : 1, maxS = Math.floor(16 * 1376 * 768 / (w * h * k));
+      $$('.rm-sm button', pr).forEach(b => b.classList.toggle('on', b.dataset.sm === p.smooth));
+      $('.rm-up', pr).checked = p.up; $('.rm-det', pr).hidden = !p.up; $('.rm-detr', pr).value = p.det; $('.rm-detv', pr).textContent = p.det;
+      $('.rm-upres', pr).textContent = `· ${w * 2}×${h * 2}`;
+      $('.rm-posth', pr).innerHTML = (p.smooth ? 'Промежуточные кадры дорисует RIFE, скорость движения та же. ' : 'Модель делает 24 кадра в секунду. ')
+        + (p.up ? (S.dur > maxS ? `<b style="color:var(--pink)">С ×2 при ${w}×${h}${k > 1 ? ' и ' + (k === 2 ? 48 : 60) + ' fps' : ''} ролик может быть до ${maxS} с.</b> Сократите длительность${k > 1 ? ' или выберите 24 fps' : ''}.` : `С ×2 ролик до ${maxS} с при этом размере.`) : '');
+    };
+    pr.addEventListener('click', e => { const b = e.target.closest('.rm-sm button'); if (!b) return; root._post.smooth = b.dataset.sm; save(); paint(); });
+    pr.addEventListener('change', e => { if (e.target.classList.contains('rm-up')) { root._post.up = e.target.checked; save(); paint(); } });
+    pr.addEventListener('input', e => { if (e.target.classList.contains('rm-detr')) { root._post.det = +e.target.value; $('.rm-detv', pr).textContent = e.target.value; save(); } });
+    $('.rm-params', root).append(pr); paint();
+    $('.rm-params', root).addEventListener('click', () => setTimeout(paint, 0)); $('.rm-params', root).addEventListener('input', () => setTimeout(paint, 0));   // the size and length change the ×2 limit
+  }
   $$('.rm-prompt', root).forEach(attachRu);
   if (cfg.swap) {
     S.sound = 'original'; S.smallRef = true;
@@ -11450,6 +11529,7 @@ async function openUpscale(it, file) {   // `file`: any file of the user (not fr
   const have = (st.modes || []).includes('upscale') && !(st.models || []).some(m => m.role.startsWith('seedvr') && !m.have);
   const haveRelay = (st.modes || []).includes('relayvsr') && !(st.models || []).some(m => m.role.startsWith('relayvsr') && !m.have);
   let dlHave = true, dlInfo = {}; try { const dc = await (await fetch('/api/dlss_check')).json(); dlHave = it.kind === 'image' ? dc.image : dc.video; dlInfo = dc; } catch {}
+  let rf = { rife: true, vhs: true }; if (it.kind !== 'image') try { rf = await (await fetch('/api/rife_check')).json(); } catch {}
   const relayOld = comfyOld(st.comfy_version), gbV = st.vram_total ? st.vram_total / 1073741824 : 0;   // an old ComfyUI has no RelayVSR node; 8 GB is the edge for SeedVR2
   let m = $('#upMenu');
   if (!m) { m = document.createElement('div'); m.className = 'modal'; m.id = 'upMenu'; document.body.append(m); }
@@ -11463,16 +11543,26 @@ async function openUpscale(it, file) {   // `file`: any file of the user (not fr
       ? `<div class="note"><span>Изображение станет крупнее и чётче (с деталями). Это занимает от десятков секунд до нескольких минут. Задание пойдёт в очередь, а готовое изображение появится в Библиотеке отдельным файлом, исходная останется.</span></div>`
       : `<div class="note"><span>Видео станет крупнее и чётче, звук останется прежним. Это долго: от нескольких минут до часа на видео. Задание пойдёт в очередь, вы можете заниматься другим, а готовое видео появится в Библиотеке отдельным файлом. Если ждать не хочется — просто закройте это окно.</span></div>`)
     + (it.kind !== 'image' && gbV && gbV <= 8.5 ? `<div class="note warn" style="margin-top:10px"><span><b>У вас ${Math.round(gbV)} ГБ видеопамяти.</b> Для увеличения это на пределе: «в 2 раза» (SeedVR2) на таком объёме часто не помещается. Выбирайте <b>«в 1,5 раза»</b> или быстрый вариант, а видео берите короче и меньше. Закройте остальные программы, которым нужна видеокарта.</span></div>` : '')
-    + `<div class="up-tabs">${it.kind === 'image' ? '' : '<button type="button" class="up-t" data-t="relay"><b>⚡ Быстро</b><small>RelayVSR · в 2 раза</small></button>'}<button type="button" class="up-t" data-t="seed"><b>✨ Качественно</b><small>SeedVR2 · долго</small></button><button type="button" class="up-t" data-t="dlss"><b>🕹️ DLSS 5</b><small>реализм лица и света</small></button></div>`
+    + `<div class="up-tabs">${it.kind === 'image' ? '' : '<button type="button" class="up-t" data-t="relay"><b>⚡ Быстро</b><small>RelayVSR · в 2 раза</small></button>'}<button type="button" class="up-t" data-t="seed"><b>✨ Качественно</b><small>SeedVR2 · долго</small></button><button type="button" class="up-t" data-t="dlss"><b>🕹️ DLSS 5</b><small>реализм лица и света</small></button>${it.kind === 'image' ? '' : '<button type="button" class="up-t" data-t="rife"><b>🎞️ Плавность</b><small>RIFE · 48 / 60 fps</small></button>'}</div>`
     + (it.kind === 'image' ? '' : (() => {   // fast (RelayVSR) pane
       const relayT = (w && h ? (w * 2) * (h * 2) / 1048576 / 4 : 0.9) * Math.round(secs * 24) * 0.7;   // seconds; an estimate for an RTX 4060 Ti (the author's 5090 is ~3.5x faster)
-      const tooBig = w && h && w * h * secs > 16 * 1376 * 768;
+      const tooBig = w && h && w * h * secs * (it.fps || 24) / 24 > 16 * 1376 * 768;
       return `<div class="up-p" data-p="relay"><div style="margin-top:14px"><div style="font-weight:800;font-size:15px;margin-bottom:4px">⚡ Быстро — RelayVSR, в 2 раза${w ? ` · ${w * 2}×${h * 2}` : ''}</div>`
         + `<div class="hint" style="margin-bottom:8px">Примерно ${fmtTime(relayT)} на RTX 4060 Ti (оценка). Видео не длиннее ~15 с при 1376×768: оно целиком грузится в память.${tooBig ? ' <b style="color:var(--pink)">Это видео для быстрого варианта слишком большое.</b>' : ''}${relayOld ? ` <b style="color:var(--pink)">Нужен ComfyUI 0.45.0 или новее (у вас ${esc(st.comfy_version || '?')}): обновите его в Настройках, блок «Движок».</b>` : ''}</div>`
         + (haveRelay ? `<label style="display:block;font-size:13px;margin-bottom:8px"><b>Детали: <span id="upDetailV">70</span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" id="upDetail" min="0" max="100" step="5" value="70" style="width:100%"></label><button class="btn pri up-s" data-e="relay" data-k="2" type="button"${tooBig || relayOld ? ' disabled' : ''}>Увеличить быстро</button>`
           : `<div class="hint" style="margin-bottom:8px">Нужна модель RelayVSR (около 5,3 ГБ).${st.engine === 'managed' ? '' : ' В своём ComfyUI положите relayvsr_x2_lightx2v_int8_convrot в diffusion_models и relayvsr_flash_vae_x2_fp32 в vae.'}</div>`
             + (st.engine === 'managed' ? '<button class="btn pri" data-dl="relayvsr" type="button">Скачать модель</button>' : '')) + '</div>'
         + '</div>';
+    })())
+    + (it.kind === 'image' ? '' : (() => {   // «Плавность»: RIFE in-between frames (ComfyUI-Frame-Interpolation)
+      const fps0 = it.fps || 24, frames = Math.round(secs * fps0), mp = w && h ? w * h / 1048576 : 0.9;
+      const tEst = mul => fmtTime(Math.max(10, frames * (mul - 1) * mp * 0.09));   // seconds; a rough guess for an RTX 4060 Ti class card, not measured
+      const can60 = Math.abs(fps0 - 24) < 0.6 || Math.abs(fps0 - 30) < 0.6;
+      const btn = (k, name, sub, mul, off) => `<button class="btn up-s${k === 'x2' ? ' pri' : ''}" data-e="rife" data-k="${k}" type="button"${off ? ' disabled' : ''}>${name}<small style="display:block;opacity:.8">${sub} · примерно ${tEst(mul)}</small></button>`;
+      return `<div class="up-p" data-p="rife" hidden><div style="margin-top:14px"><div style="font-weight:800;font-size:15px;margin-bottom:4px">🎞️ Плавность — промежуточные кадры (RIFE)</div>`
+        + `<div class="hint" style="margin-bottom:10px">Между кадрами дорисовываются новые: движение (волосы, одежда, повороты камеры) становится плавнее, длина и звук не меняются. Лучше делать <b>до</b> увеличения: на маленьком видео это быстрее и требует меньше памяти.${it.fps ? ` <b>У этого видео уже ${it.fps} fps.</b>` : ''}</div>`
+        + (rf.rife ? '' : `<div class="note warn" style="margin-bottom:10px"><span><b>В вашем ComfyUI нет узла RIFE.</b> Установите <b>ComfyUI-Frame-Interpolation</b> через ComfyUI-Manager (поиск «Frame Interpolation») или <code>git clone https://github.com/Fannovel16/ComfyUI-Frame-Interpolation</code> в папку <code>custom_nodes</code>, затем запустите его <code>install.py</code> Python'ом ComfyUI и перезапустите ComfyUI. Модель (около 20 МБ) скачается сама.</span></div>`)
+        + `<div style="display:grid;gap:10px">${btn('x2', `×2 — ${fps0 * 2} fps`, 'самое чистое движение', 2, !rf.rife || (it.fps && it.fps >= 48))}${btn('60', '60 fps', rf.vhs ? (Math.abs(fps0 - 24) < 0.6 ? 'кадров в 5 раз больше, потом каждый второй: дольше' : 'в 2 раза') : 'нужен ещё узел VideoHelperSuite', Math.abs(fps0 - 24) < 0.6 ? 5 : 2, !rf.rife || !rf.vhs || !can60 || fps0 >= 59)}</div></div></div>`;
     })())
     + (() => {   // DLSS 5 mini editor (unofficial node of the user's own ComfyUI)
       const sel = (id, name, lst, d) => `<div class="dl-f"><label for="${id}">${name}</label><select id="${id}" class="dl-in">${lst.map(x => `<option${x === d ? ' selected' : ''}>${x}</option>`).join('')}</select></div>`;
