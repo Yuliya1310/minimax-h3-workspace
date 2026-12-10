@@ -1,5 +1,6 @@
 # PyInstaller spec: python -m PyInstaller app/build/h3studio.spec --noconfirm --distpath app/build/dist --workpath app/build/work
 from pathlib import Path
+import os
 import re
 
 APP = Path(SPECPATH).parent
@@ -32,7 +33,11 @@ VSVersionInfo(
 a = Analysis(
     [str(APP / "main.py")],
     pathex=[str(APP)],
-    datas=[(str(APP / "ui" / "index.html"), "ui"), (str(APP / "ui" / "previews"), "ui/previews"), (str(APP / "ui" / "vendor"), "ui/vendor"), (str(APP / "skills"), "skills"), (str(APP / "rh_workflows"), "rh_workflows"), (str(APP / "bin"), "bin"), (str(APP / "icon_nodes"), "icon_nodes"), (str(APP / "graphs3d"), "graphs3d")],
+    datas=[(str(APP / "ui" / "index.html"), "ui"), (str(APP / "ui" / "previews"), "ui/previews"), (str(APP / "ui" / "vendor"), "ui/vendor"), (str(APP / "skills"), "skills"), (str(APP / "rh_workflows"), "rh_workflows"), (str(APP / "bin"), "bin"), (str(APP / "icon_nodes"), "icon_nodes"), (str(APP / "graphs3d"), "graphs3d"),
+           (str(APP.parent / "Workflow" / "Fish-Audio-Drama-3" / "Fish Audio_drama3.json"),
+            "Workflow/Fish-Audio-Drama-3"),
+           (str(APP.parent / "Workflow" / "Fish-Audio-Drama-3" / "ГЕНЕРАЛЬНЫЙ_ПРОМПТ.md"),
+            "Workflow/Fish-Audio-Drama-3")],
     hiddenimports=["webview.platforms.edgechromium", "webview.platforms.winforms", "clr", "certifi"],
     excludes=["tkinter", "matplotlib", "PIL", "pandas", "scipy", "IPython"],
 )
@@ -45,4 +50,5 @@ exe = EXE(
     version=str(VI),
     console=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="MinimaxH3Workspace")
+if os.environ.get("H3STUDIO_EXE_ONLY") != "1":
+    coll = COLLECT(exe, a.binaries, a.datas, name="MinimaxH3Workspace")

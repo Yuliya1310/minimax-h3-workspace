@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import webbrowser
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import aiohttp
 from aiohttp import web
@@ -864,6 +864,9 @@ class App:
                 await self.broadcast({"type": "preview_anim", "prompt_id": run["prompt_id"], "image": d["image"],
                                       "mime": d.get("mime") or "image/jpeg", "step": d.get("step"), "total": d.get("total")})
             return
+        render = getattr(self, "drama3_render", None)
+        if render and render.get("pid") and render["pid"] == d.get("prompt_id"):
+            self.drama3_event(render, t, d)
         job = self.jobs.get(d.get("prompt_id"))
         if not job:
             return
@@ -3440,7 +3443,8 @@ class App:
             patch = outputs["11"]["images"][0]
             original, generated, mask = await asyncio.gather(
                 read_image(input_file(edit["image"])), read_image(patch), read_image(input_file(edit["mask"])))
-            encoded = await asyncio.to_thread(blend, original, generated, mask, edit["x"], edit["y"])
+            encoded = await asyncio.to_thread(blend, original, generated, mask, edit["x"], edit["y"],
+                                              sprite_background=edit.get("sprite_background"))
             folder = self.results_dir()
             if project := meta.get("studio_project"):
                 folder = self.project_results_path(project["id"]) or (folder / "Проекты" / project["folder"])
@@ -3485,17 +3489,23 @@ class App:
             mask_width, mask_height = int(form.get("mw", "0")), int(form.get("mh", "0"))
         except ValueError:
             mask_width, mask_height = 0, 0
-        max_feather = 16 if fill else 3
+        sprite = form.get("sprite_edges") == "1"
+        if sprite and (not fill or not size or self.rh() or RH_IMAGE.get()):
+            raise web.HTTPBadRequest(text="Для режима «Чёткий контур, мягкий стык» нужен выбранный цвет фона и локальный ComfyUI.")
+        crisp = form.get("crisp_edge") == "1" and not sprite
+        max_feather = 0 if crisp or sprite else 16 if fill else 3
         feather = min(max_feather, min(mask_width, mask_height) // 24) if mask_width > 0 and mask_height > 0 else max_feather
         graph, stages = wf.qwen_inpaint_graph(self.model_names, prompt, image, form["_crop"], form["_mask"], x, y, mp, seed,
-                                             size, fill_color=int(fill[1:], 16) if fill else None, feather=feather)
+                                             size, fill_color=int(fill[1:], 16) if fill and not sprite else None, feather=feather, crisp=crisp)
         graph = self.tuned(graph, "qwen")
         meta = {
             "mode": "qwen", "sub": "Инпейнт", "prompt": prompt, "aspect": "",
             "q": "", "len": 0.0, "res": "", "seed": seed}
-        if not fill and size and not self.rh() and not RH_IMAGE.get():
+        if sprite or (not crisp and not fill and size and not self.rh() and not RH_IMAGE.get()):
             graph["11"] = {"class_type": "PreviewImage", "inputs": {"images": ["23", 0]}}
             meta["_inpaint_blend"] = {"image": image, "mask": form["_mask"], "x": x, "y": y}
+            if sprite:
+                meta["_inpaint_blend"]["sprite_background"] = [int(fill[i:i + 2], 16) for i in (1, 3, 5)]
         return await self.queue(graph, stages, meta)
 
     async def h_generate_video(self, req):
@@ -3576,6 +3586,8 @@ class App:
     def lora_here(x, mode):
         """Is an own LoRA on in this mode. A LoRA added from a mode block has `use` (the modes it works in: a new one works NOWHERE else);
         the older ones (added on the Models screen) keep their rule: on everywhere except the modes of `skip`."""
+        if x.get("paused"):
+            return False
         if "use" in x:
             return mode in (x.get("use") or [])
         return bool(x.get("on", True)) and mode not in (x.get("skip") or [])
@@ -3673,11 +3685,17 @@ class App:
         if changed:
             self.config.update(lora_seen=seen)
 
-    def unique_loras(self):
+    @staticmethod
+    def lora_key(file):
+        return str(file or "").replace("/", "\\").casefold()
+
+    def unique_loras(self, items=None):
         """The user's own LoRAs, one entry per file (older versions let one file be added several times: it was mixed in again and again)."""
         seen, out = set(), []
-        for x in self.config.get("custom_loras") or []:
-            key = str(x.get("file") or "").replace("/", "\\").lower()
+        for x in self.config.get("custom_loras") or [] if items is None else items:
+            if not isinstance(x, dict):
+                continue
+            key = self.lora_key(x.get("file"))
             if key and key not in seen:
                 seen.add(key)
                 out.append(x)
@@ -3738,23 +3756,83 @@ class App:
         return self.lora_family_guess(name) or self.lora_family_guess(self.lora_header_text(name))
 
     async def h_loras_custom(self, req):
-        try:
-            _, files = await self.comfy_json("GET", "/models/loras")
-        except Exception:
-            raise web.HTTPServiceUnavailable(text="ComfyUI не отвечает")
+        files = await self.lora_inventory()
         items = self.unique_loras()
         if len(items) != len(self.config.get("custom_loras") or []):
             self.config.update(custom_loras=items)   # the doubles are removed for good
         mode = req.query.get("mode", "")
         fam = self.LORA_FAMILY_OF_MODE.get(mode)
-        lst = [{"file": f, "family": await asyncio.to_thread(self.lora_family, f)} for f in (files or [])]
-        return web.json_response({"files": files or [], "items": items, "family": fam, "list": lst})
+        lst = [{"file": f, "family": await asyncio.to_thread(self.lora_family, f)} for f in (files or [])] if mode else []
+        return web.json_response({"files": files, "items": items, "family": fam, "list": lst})
+
+    async def lora_inventory(self):
+        try:
+            status, files = await self.comfy_json("GET", "/models/loras", timeout=aiohttp.ClientTimeout(total=8))
+            if status == 200 and isinstance(files, list) and all(isinstance(file, str) for file in files):
+                return files
+        except Exception:
+            pass
+        return None
+
+    async def save_custom_loras(self, items, removed):
+        updates = {"custom_loras": items}
+        if removed:
+            updates["lora_family"] = {file: fam for file, fam in (self.config.get("lora_family") or {}).items()
+                                      if self.lora_key(file) not in removed}
+        self.config.update(**updates)
+        memory = None
+        if removed:
+            try:
+                status, _ = await self.comfy_json("POST", "/free", json={"unload_models": True, "free_memory": True},
+                                                  timeout=aiohttp.ClientTimeout(total=5))
+                memory = "requested" if status < 300 else "unavailable"
+            except Exception:
+                memory = "unavailable"
+        return web.json_response({"ok": True, "items": self.unique_loras(), "removed": len(removed), "memory": memory})
 
     async def h_loras_custom_set(self, req):
         if self.locked():
             raise web.HTTPForbidden(text="В режиме «Я новичок» свои LoRA не подключаются: всё уже настроено.")
+        body = await req.json()
+        action = body.get("action")
+        if action:
+            files = await self.lora_inventory() if action in ("remove_missing", "add") else None
+            if action in ("remove_missing", "add") and files is None:
+                raise web.HTTPServiceUnavailable(text="ComfyUI не отвечает. Список сохранённых LoRA доступен, наличие файлов пока неизвестно.")
+            items = self.unique_loras()
+            key = self.lora_key(body.get("file"))
+            hit = next((x for x in items if self.lora_key(x["file"]) == key), None)
+            removed = set()
+            if action == "add":
+                file = next((f for f in files if self.lora_key(f) == key), None)
+                if not file:
+                    raise web.HTTPBadRequest(text="ComfyUI не видит этот файл LoRA.")
+                if not hit:
+                    items.append({"file": file, "strength": 0.8, "on": True, "skip": [], "use": []})
+            elif action == "edit" and hit:
+                hit = dict(hit)
+                items = [hit if self.lora_key(x["file"]) == key else x for x in items]
+                if "paused" in body:
+                    hit["paused"] = bool(body["paused"])
+                    if not hit["paused"] and "use" not in hit:
+                        hit["on"] = True
+                if "strength" in body:
+                    try:
+                        hit["strength"] = max(-4.0, min(4.0, float(body["strength"])))
+                    except (TypeError, ValueError):
+                        raise web.HTTPBadRequest(text="Недопустимая сила LoRA") from None
+            elif action in ("remove", "remove_missing", "clear"):
+                available = {self.lora_key(f) for f in files or []}
+                keys = {self.lora_key(x["file"]) for x in items}
+                removed = keys if action == "clear" else keys - available if action == "remove_missing" else keys & {key}
+                items = [x for x in items if self.lora_key(x["file"]) not in removed]
+            else:
+                raise web.HTTPBadRequest(text="Неизвестное действие или LoRA уже убрана из списка.")
+            return await self.save_custom_loras(items, removed)
         items = []
-        for x in (await req.json()).get("items", [])[:60]:
+        for x in body.get("items", []):
+            if not isinstance(x, dict):
+                continue
             try:
                 strength = max(-4.0, min(4.0, float(x.get("strength", 0.8))))
             except (TypeError, ValueError):
@@ -3762,11 +3840,14 @@ class App:
             if isinstance(x.get("file"), str) and x["file"]:
                 skip = [m for m in (x.get("skip") or []) if m in catalog.MODE_ROLES][:20]
                 item = {"file": x["file"], "strength": strength, "on": bool(x.get("on", True)), "skip": skip}
+                if x.get("paused"):
+                    item["paused"] = True
                 if "use" in x:
                     item["use"] = [m for m in (x.get("use") or []) if m in catalog.MODE_ROLES][:20]
                 items.append(item)
-        self.config.update(custom_loras=items)
-        return web.json_response({"ok": True})
+        items = self.unique_loras(items)
+        removed = {self.lora_key(x["file"]) for x in self.unique_loras()} - {self.lora_key(x["file"]) for x in items}
+        return await self.save_custom_loras(items, removed)
 
     async def h_loras_custom_mode(self, req):
         """The «Модели и LoRA» block of a mode: switch an own LoRA on / off for THIS mode, set its strength, or add a file from the ComfyUI folder
@@ -3785,12 +3866,10 @@ class App:
                 return web.json_response({"ok": False, "warn":
                     f"{detail} Возможны ошибки или слабый эффект. Всё равно подключить LoRA?"})
         items = self.unique_loras()
-        hit = next((x for x in items if x.get("file") == file), None)
+        hit = next((x for x in items if self.lora_key(x.get("file")) == self.lora_key(file)), None)
         if not hit:
             if not (body.get("create") and isinstance(file, str) and file):
                 raise web.HTTPBadRequest(text="Такой LoRA нет в списке")
-            if len(items) >= 60:
-                raise web.HTTPBadRequest(text="Своих LoRA уже 60: уберите ненужные на экране «Модели»")
             hit = {"file": file, "strength": 0.8, "on": True, "skip": [], "use": []}
             items.append(hit)
             fam = self.LORA_FAMILY_OF_MODE.get(mode)
@@ -3799,7 +3878,8 @@ class App:
                 lf[file] = fam
                 self.config.update(lora_family=lf)
         if "use" not in hit:   # an older LoRA: its modes become an explicit list, the behaviour stays the same
-            hit["use"] = [m for m in catalog.MODE_ROLES if self.lora_here(hit, m)]
+            legacy = {**hit, "paused": False}
+            hit["use"] = [m for m in catalog.MODE_ROLES if self.lora_here(legacy, m)]
         if body.get("strength") is not None:
             try:
                 hit["strength"] = max(-4.0, min(4.0, float(body["strength"])))
@@ -3809,6 +3889,7 @@ class App:
             use = [m for m in hit["use"] if m != mode]
             if body.get("on"):
                 use.append(mode)
+                hit.pop("paused", None)
             hit["use"] = use
         self.config.update(custom_loras=items)
         return web.json_response({"ok": True})
@@ -4092,6 +4173,8 @@ class App:
         role = req.query.get("role")
         if role in roles:
             return web.json_response({"files": await self.studio_files(role)})
+        if req.query.get("steps") == "1":
+            return web.json_response({"presets": presets, "tuning": tuning})
         if not self.model_names:
             await self.resolve_models()
         samplers, schedulers = await self.sampler_lists()
@@ -5678,8 +5761,13 @@ class App:
                 return default
         method = form.get("method") if form.get("method") in ("green", "rmbg", "matanyone") else "matanyone"
         want = {k: form.get(k) == "1" for k in ("png", "sprite", "webp", "telegram")}
-        if not any(want.values()):
+        with_background = mode == "image" and form.get("with_background") == "1" and not want["telegram"]
+        if not with_background and not any(want.values()):
             raise web.HTTPBadRequest(text="Отметьте, что сохранить: кадры PNG, спрайт-лист, WEBP или стикер Telegram")
+        seed_text = form.get("seed", "")
+        if seed_text and (not re.fullmatch(r"[0-9]{1,16}", seed_text) or int(seed_text) > 2 ** 53 - 1):
+            raise web.HTTPBadRequest(text="Seed должен быть целым числом от 0 до 9007199254740991.")
+        seed = int(seed_text) if seed_text else random.randrange(2 ** 50)
         prompt = form.get("prompt", "").strip()
         if motion:
             await self.need_models("refs")
@@ -5771,7 +5859,7 @@ class App:
         name = re.sub(r"[^\w\-]+", "_", form.get("name") or Path(fname).stem or (item or {}).get("prompt", "")[:30] or "icon", flags=re.UNICODE).strip("_")[:40] or "icon"
         run = uuid.uuid4().hex[:8]
         folder = f"{name}_{run}"
-        o = {"mode": mode, "prompt": prompt, "seconds": seconds, "seed": random.randrange(2 ** 50),
+        o = {"mode": mode, "prompt": prompt, "seconds": seconds, "seed": seed, "with_background": with_background,
              "vsize": vs, "bg": form.get("bg", "") if form.get("bg") in ("green", "pink", "blue", "white", "gray", "black") else "", "cutbg": form.get("cutbg") == "1",
              "method": method, "edge": num("edge", -2, -8, 4), "threshold": num("threshold", 2, 1, 20) / 100, "r_erode": num("r_erode", 0, 0, 20),
              "r_dilate": num("r_dilate", 0, 0, 20), "despill": form.get("despill", "1") == "1", "loop": form.get("loop", "1") == "1", "key": form.get("key", "green"),
@@ -5791,7 +5879,7 @@ class App:
             if status != 200:
                 raise web.HTTPBadGateway(text="Не удалось передать видео с движениями в ComfyUI")
             o["motion"] = {"models": self.model_names, "video": res["name"], "prompt": wf.icons_motion_prompt(prompt), "width": vs[0], "height": vs[1], "keep": keep}
-            if not o["bg"]:
+            if not o["bg"] and not with_background:
                 o["bg"] = "green"   # a transparent picture needs a flat background for the video
         count = num("count", 0, 0, 200)
         fast = 0.0   # the whole movement plays in this many seconds, faster or slower than made (0: the speed stays as made)
@@ -5840,9 +5928,13 @@ class App:
         icons = {"run": run, "name": name, "folder": folder, "step": num("step", 1, 1, 12), "cols": num("cols", 0, 0, 40), "fps": 24.0,
                  "w": sz[0] if sz else 0, "h": sz[1] if sz else 0, "src": "motion" if motion else mode, "count": count, "loop": o["loop"], "fast": fast, "slow": slow, "stay": stay, **want}
         sub = {"green": "по зелёному", "rmbg": "RMBG", "matanyone": "MatAnyone"}[method]
-        return await self.queue(graph, stages, {"mode": "icons", "sub": "Анимированные иконки · " + sub, "prompt": name, "aspect": "", "q": "",
+        meta = {"mode": "icons", "sub": "2D Game Animation · MP4 с фоном" if with_background else "Анимированные иконки · " + sub,
+                "prompt": (prompt or name) if with_background else name, "aspect": "", "q": "",
                                                 "len": keep / wf.FPS if keep else float(o["seconds"]) if mode == "image" else float((item or {}).get("len") or 0),
-                                                "res": f"{vs[0]}×{vs[1]}" if vs else "", "seed": o["seed"], "icons": icons})
+                                                "res": f"{vs[0]}×{vs[1]}" if vs else "", "seed": o["seed"]}
+        if not with_background:
+            meta["icons"] = icons
+        return await self.queue(graph, stages, meta)
 
     async def comfy_choices(self, cls, field, strict=False):
         """The file names ComfyUI offers in a loader node (the list of its models). strict=True: None when ComfyUI did not tell the list
@@ -6473,17 +6565,177 @@ class App:
             return web.json_response({"ready": False, "state": "cloud", "reason": "Voice Lab работает на этом компьютере, а сейчас включено облако RunningHub."})
         have, models = await self.voice_model_options()
         if have is None:
-            return web.json_response({"ready": False, "state": "offline", "reason": "ComfyUI не запущен."})
+            return web.json_response({"ready": False, "state": "offline", "reason": "ComfyUI не запущен.",
+                                      "drama3": {"ready": False, "files": voicelab.DRAMA3_FILES}})
+        drama = await self.drama3_status()
         if not have:
             nd = self.dlss_nodes_dir()
             if nd and (nd / voicelab.VOICE_PACK["name"]).is_dir():   # the files are there, but the node did not load: say why (the engine log tells)
                 tail = self.process.log_tail(400) if self.process else ""
                 why = next((ln.strip() for ln in reversed(tail.splitlines()) if "[OmniVoice]" in ln and ("fail" in ln.lower() or "missing" in ln.lower() or "broken" in ln.lower())), "")
-                return web.json_response({"ready": False, "state": "nonode", "installed": True,
+                return web.json_response({"ready": False, "state": "nonode", "installed": True, "drama3": drama,
                                           "reason": "Модуль OmniVoice установлен, но не запускается" + (f": {why}" if why else "") + ". Нажмите кнопку «Установить модуль голоса»: я сама доустановлю всё недостающее. Потом нажмите «Перезапустить программу», и всё заработает."})
-            return web.json_response({"ready": False, "state": "nonode", "reason": "Для голосов нужен модуль OmniVoice. Его можно поставить кнопкой ниже."})
+            return web.json_response({"ready": False, "state": "nonode", "reason": "Модуль OmniVoice пока не установлен.", "models": [], "downloaded": False, "vc": False, "drama3": drama})
         local = [m for m in models if "auto download" not in m]
-        return web.json_response({"ready": True, "model": voicelab.pick_model(models), "models": models, "downloaded": bool(local), "vc": bool(await self.voice_vc_info())})
+        return web.json_response({"ready": True, "model": voicelab.pick_model(models), "models": models, "downloaded": bool(local), "vc": bool(await self.voice_vc_info()), "drama3": drama})
+
+    async def h_drama3_status(self, _req):
+        if self.rh():
+            result = {"ready": False, "connection": "cloud", "reason": "Подключите локальный ComfyUI для Fish Audio.",
+                      "files": voicelab.DRAMA3_FILES}
+        else:
+            result = await self.drama3_status()
+            if result["connection"] == "connected":
+                result.update(await self.drama3_locations(result))
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def drama3_locations(self, inventory):
+        """Use ComfyUI's folder order and path index, including extra_model_paths.yaml."""
+        categories = {"models": "diffusion_models", "codecs": "vae", "asr": "asr"}
+        local = urllib.parse.urlparse(self.comfy).hostname in ("127.0.0.1", "localhost", "::1")
+        async def model_info(suffix=""):
+            try:
+                status, data = await self.comfy_json("GET", "/experiment/models" + suffix,
+                                                     timeout=aiohttp.ClientTimeout(total=4))
+                if status == 200 and isinstance(data, list):
+                    return data
+            except Exception:
+                pass
+            return []
+
+        kinds = await model_info()
+        folders = {kind["name"]: kind.get("folders") or [] for kind in kinds if isinstance(kind, dict) and "name" in kind}
+        base = None
+        if local and not all(folders.get(category) for category in categories.values()):
+            base, _ = await self.comfy_dirs()
+        paths, targets = {}, {}
+        async def file_locations(key, category):
+            candidates = folders.get(category) or ([str(base / category)] if base else [])
+            targets[category] = next((folder for folder in candidates if local and Path(folder).is_dir()), "")
+            if local and not targets[category] and base and not folders.get(category):
+                targets[category] = str(base / category)
+            names = set(inventory.get(key) or [])
+            entries = await model_info("/" + category) if names and candidates else []
+            file_paths = {}
+            for item in entries:
+                index = item.get("pathIndex")
+                name = item.get("name")
+                if name in names and isinstance(index, int) and 0 <= index < len(candidates):
+                    folder = candidates[index]
+                    path_type = PureWindowsPath if PureWindowsPath(folder).drive else PurePosixPath
+                    file_paths.setdefault(name, str(path_type(folder).joinpath(*re.split(r"[/\\]", name))))
+            if local:
+                for name in names - file_paths.keys():
+                    relative = Path(*re.split(r"[/\\]", name))
+                    for folder in candidates:
+                        candidate = Path(folder) / relative
+                        if candidate.is_file():
+                            file_paths[name] = str(candidate)
+                            break
+            paths[key] = file_paths
+
+        await asyncio.gather(*(file_locations(key, category) for key, category in categories.items()))
+        return {"file_paths": paths, "download_folders": targets}
+
+    async def drama3_status(self):
+        """The Drama 3 node/model choices exposed by the user's external ComfyUI."""
+        result = {"ready": False, "models": [], "codecs": [], "asr": [], "reason": "", "files": voicelab.DRAMA3_FILES}
+        nodes = voicelab.DRAMA3_NODES + voicelab.DRAMA3_CLONE_NODES + voicelab.DRAMA3_ASR_NODES
+
+        async def node_info(name):
+            _, data = await self.comfy_json("GET", f"/object_info/{name}", timeout=aiohttp.ClientTimeout(total=10))
+            return (data or {}).get(name)
+
+        responses = await asyncio.gather(*(node_info(name) for name in nodes), return_exceptions=True)
+        info = {name: data for name, data in zip(nodes, responses) if isinstance(data, dict)}
+        missing = [name for name in voicelab.DRAMA3_NODES if name not in info]
+        result["connection"] = "offline" if all(isinstance(response, Exception) for response in responses) else "connected"
+        result["nodes"] = not missing
+        if missing:
+            result["reason"] = ("ComfyUI не ответил на проверку. Проверьте подключение и попробуйте снова."
+                                if result["connection"] == "offline"
+                                else "В ComfyUI не найдены ноды: " + ", ".join(missing))
+        try:
+            workflow = voicelab.load_drama3_workflow()
+        except ValueError as e:
+            result["reason"] = str(e)
+            return result
+
+        generation = workflow["6"]["inputs"]
+        reference = workflow["4"]["inputs"]
+        result["settings"] = {key: generation[key] for key in (
+            "seed", "temperature", "top_p", "top_k", "max_frames", "split_long_text", "speakers"
+        )}
+        result["settings"].update(
+            shorten_long_pauses=workflow["7"]["inputs"]["shorten_long_pauses"],
+            expert_cache_gb=workflow["2"]["inputs"]["expert_cache_gb"],
+            reference_trim=reference["trim"], reference_length=reference["length"],
+        )
+        result["defaults"] = {}
+        for key, node, field, pattern in (("models", "2", "model_name", r"drama[-_ ]?3"),
+                                          ("codecs", "3", "codec_name", r"drama[-_ ]?3"),
+                                          ("asr", "9", "model_name", r"qwen3[-_ ]?asr")):
+            spec = info.get(workflow[node]["class_type"], {}).get("input", {}).get("required", {}).get(field, [])
+            options = spec[0] if spec and isinstance(spec[0], list) else spec[1].get("options", []) if len(spec) > 1 else []
+            choices = [name for name in options if isinstance(name, str) and name.lower().endswith(".safetensors")
+                       and re.search(pattern, re.split(r"[/\\]", name)[-1], re.I)]
+            result[key] = choices
+            expected = workflow[node]["inputs"][field].replace("\\", "/")
+            result["defaults"][key] = next((name for name in choices if name.replace("\\", "/") == expected),
+                next((name for name in choices if name.replace("\\", "/").rsplit("/", 1)[-1] == expected.rsplit("/", 1)[-1]), ""))
+        result["clone"] = all(name in info for name in voicelab.DRAMA3_CLONE_NODES)
+        result["ready"] = bool(result["nodes"] and result["models"] and result["codecs"])
+        if result["nodes"] and not result["ready"]:
+            absent = [label for key, label in (("models", "модель Drama 3"), ("codecs", "кодек Drama 3")) if not result[key]]
+            result["reason"] = "В ComfyUI не найдены файлы: " + ", ".join(absent)
+        if not all(name in info for name in voicelab.DRAMA3_ASR_NODES):
+            result["asr"] = []
+        return result
+
+    async def h_drama3_download_status(self, _req):
+        return web.json_response(getattr(self, "drama3_download", {}))
+
+    async def h_drama3_download(self, req):
+        body = await req.json()
+        name = body.get("file")
+        entry = voicelab.DRAMA3_FILES.get(name) if isinstance(name, str) else None
+        if not entry:
+            return web.json_response({"error": "Неизвестный файл Fish Audio."}, status=400)
+        if self.rh():
+            return web.json_response({"error": "Для загрузки подключите локальный ComfyUI."}, status=400)
+        locations = await self.drama3_locations({})
+        folder = locations["download_folders"][entry["folder"]]
+        if not folder:
+            return web.json_response({"error": "Не удалось определить папку загрузки. Проверьте подключение к локальному ComfyUI."}, status=400)
+        if body.get("folder") != folder:
+            return web.json_response({"error": "Папка загрузки изменилась. Нажмите «Проверить наличие файлов» и повторите загрузку."}, status=409)
+        if getattr(self, "drama3_task", None) and not self.drama3_task.done():
+            return web.json_response({"error": "Дождитесь окончания текущей загрузки Fish Audio."}, status=409)
+        state = self.drama3_download = {"state": "running", "file": name, "done": 0}
+        dest = Path(folder) / name
+
+        async def emit(event):
+            if event.get("total") and event.get("done") is not None:
+                state.update(done=event["done"], total=event["total"])
+
+        self.drama3_installer = inst = engine.Installer(ROOT, self.session, emit)
+
+        async def run():
+            try:
+                await inst.download(entry["url"], dest, "drama3", name, int(entry["size"] * 10**9))
+                state.update(state="done", message=f"Файл в папке {dest.parent}.")
+            except engine.Cancelled:
+                state.update(state="stopped", message="Загрузка остановлена. При повторном запуске она продолжится.")
+            except Exception as exc:
+                state.update(state="error", message=str(exc)[:300])
+
+        self.drama3_task = asyncio.create_task(run())
+        return web.json_response(state)
+
+    async def h_drama3_download_cancel(self, _req):
+        if getattr(self, "drama3_installer", None):
+            self.drama3_installer.cancelled = True
+        return web.json_response({"ok": True})
 
     async def h_voice_install(self, req):
         """Puts the OmniVoice node pack into custom_nodes and installs its python packages (the node's own install.py).
@@ -6628,37 +6880,50 @@ class App:
 
     async def h_reflab_describe(self, req):
         """«Описать»: the agent's model looks at the pictures and writes a short 'who' phrase and the features to keep."""
+        local_only = req.path == "/api/refmodes/describe"
+        if local_only and self.remote():
+            raise web.HTTPBadRequest(text="Для описания карточки по фото переключите Агент на локальную модель в разделе «LLM».")
         try:
             body = await req.json()
         except ValueError:
             raise web.HTTPBadRequest(text="Не удалось прочитать данные")
         imgs = [u for u in (body.get("images") or [])[:4] if isinstance(u, str) and u.startswith("data:image")]
-        typ = body.get("type") if body.get("type") in reflab.TYPES else "character"
+        typ = body.get("type")
+        if typ not in reflab.TYPES and not (local_only and typ == "vehicle"):
+            typ = "character"
         if not imgs:
             raise web.HTTPBadRequest(text="Сначала добавьте картинку: по ней программа составит описание")
-        if self.jobs and not self.remote():
+        remote = not local_only and bool(self.remote())
+        if self.jobs and not remote:
             raise web.HTTPBadRequest(text="Идёт генерация: описание можно будет сделать, когда она закончится.")
         variant = await self.llm_variant()
-        if not self.remote() and not self.llm.installed(variant):
+        if not remote and not self.llm.installed(variant):
             raise web.HTTPBadRequest(text="Модель агента ещё не скачана: её можно скачать на странице «LLM». Пока впишите описание вручную.")
-        if not self.remote() and not self.llm.vision(variant):
+        if not remote and not self.llm.vision(variant):
             raise web.HTTPBadRequest(text="У выбранной модели агента нет файла «зрения» (mmproj): она не видит картинки. Впишите описание вручную.")
-        if not self.remote() and not self.llm.alive():
+        if not remote and not self.llm.alive():
             try:
                 await self.comfy_json("POST", "/free", json={"unload_models": True, "free_memory": True})
             except Exception:
                 pass
             self.llm.start(variant)
             await ag.wait_ready(self.session, self.llm)
-        what = {"character": "the person or creature", "object": "the object", "location": "the place"}[typ]
+        what = {"character": "the person or creature", "object": "the object", "location": "the place", "vehicle": "the vehicle"}[typ]
         ask = (f"Look at the picture(s): {what} is shown. Reply with ONLY a JSON object with two string fields. "
                '"who": one short English noun phrase starting with "the" (like "the man in a dark denim jacket"). '
                '"features": one English sentence listing what must stay the same in every view (colours, materials, clothes, marks, shapes, style). '
                "No other text.")
+        if local_only:
+            ask += (" Describe only visible traits. Do not guess a person's identity, eye colour, or details not visible in the pictures."
+                    " If the photos show different outfits, mention only consistent traits.")
         payload = {"messages": [{"role": "user", "content": [{"type": "text", "text": ask}] + [{"type": "image_url", "image_url": {"url": u}} for u in imgs]}],
                    "stream": False, "temperature": 0.3, "chat_template_kwargs": {"enable_thinking": False}, "thinking_budget_tokens": 0}
         try:
-            async with self.llm_post(payload, timeout=aiohttp.ClientTimeout(total=240)) as r:
+            timeout = aiohttp.ClientTimeout(total=240)
+            # Card photos are sent directly to the local model, even if API settings change mid-request.
+            response = (self.session.post(self.llm.url + "/v1/chat/completions", json=payload, timeout=timeout)
+                        if local_only else self.llm_post(payload, timeout=timeout))
+            async with response as r:
                 if r.status != 200:
                     raise RuntimeError(f"ошибка {r.status}")
                 text = (await r.json())["choices"][0]["message"].get("content") or ""
@@ -6670,9 +6935,58 @@ class App:
         except ValueError:
             d = {}
         who, feats = reflab.clean(d.get("who"), 300), reflab.clean(d.get("features"), 1200)
-        if not who and not feats:
+        if not local_only and not who and not feats:
             who = reflab.clean(text, 300)
         return web.json_response({"who": who, "features": feats})
+
+    @staticmethod
+    def drama3_event(render, event, data):
+        node = str(data.get("node"))
+        stage = render["nodes"].get(node)
+        if event == "execution_start":
+            render["stage"] = "load"
+        elif event == "executing" and stage:
+            render["stage"] = stage
+        elif event == "progress" and (stage == "synthesize" or (node == "None" and render["stage"] == "synthesize")):
+            value, total = data.get("value"), data.get("max")
+            if isinstance(value, (int, float)) and isinstance(total, (int, float)) and 0 <= value <= total and total > 0:
+                now = time.monotonic()
+                previous = render.get("sample")
+                if not previous or previous[1] != total or value < previous[0]:
+                    render["sample"] = (value, total, now)
+                    render.pop("eta", None)
+                elif value > previous[0] and value - previous[0] >= max(3, total * 0.03) and now - previous[2] >= 2:
+                    render["eta"] = round((now - previous[2]) / (value - previous[0]) * (total - value))
+                render.update(stage="synthesize", value=value, total=total)
+        elif event == "execution_success":
+            render["stage"] = "save"
+
+    async def h_drama3_render_progress(self, req):
+        render = getattr(self, "drama3_render", None)
+        if not render or render["id"] != req.match_info["id"]:
+            return web.json_response({}, headers={"Cache-Control": "no-store"})
+        data = {key: render[key] for key in ("stage", "value", "total") if key in render}
+        if render["stage"] == "synthesize" and "eta" in render:
+            data["eta"] = render["eta"]
+        if render.get("cancel"):
+            data["stage"] = "stopping"
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
+
+    async def cancel_drama3_prompt(self, render):
+        pid = render.get("pid")
+        if not pid:
+            return
+        await self.comfy_json("POST", "/queue", json={"delete": [pid]})
+        _, queue = await self.comfy_json("GET", "/queue")
+        if any(item[1] == pid for item in (queue or {}).get("queue_running", [])):
+            await self.comfy_json("POST", "/interrupt", json={"prompt_id": pid})
+
+    async def h_drama3_render_cancel(self, req):
+        render = getattr(self, "drama3_render", None)
+        active = bool(render and render["id"] == req.match_info["id"])
+        if active:
+            render["cancel"] = True
+        return web.json_response({"ok": True, "active": active})
 
     async def h_voice_cancel(self, _req):
         self.voice_stop = True
@@ -6775,6 +7089,117 @@ class App:
         finally:
             self.voice_dl = None
 
+    async def generate_drama3(self, render, text, p, files, sample):
+        drama = await self.drama3_status()
+        if not drama["ready"]:
+            return web.json_response({"error": drama.get("reason") or "Fish Audio Drama 3 не готова в ComfyUI."}, status=400)
+        def selected(field, key):
+            value = p.get(field)
+            options = drama[key]
+            return value if value in options else drama["defaults"][key] or next(iter(options), "")
+
+        model_name = selected("drama_model", "models")
+        codec_name = selected("drama_codec", "codecs")
+        asr_name = selected("drama_asr", "asr")
+        transcript = str(p.get("ref_text") or "").strip()
+        cast = None
+        ref = ""
+        try:
+            if p.get("drama_mode") == "dialog":
+                roles = p.get("drama_cast")
+                if not isinstance(roles, list) or not all(isinstance(role, dict) for role in roles):
+                    raise ValueError("Укажите персонажей для диалога.")
+                used_slots = {slot for slot, _ in voicelab.drama3_dialog_lines(text, len(roles))}
+                cast = [{} for _ in roles]
+                for slot in sorted(used_slots):
+                    role = roles[slot]
+                    description = " ".join(str(role.get("description") or "").split())
+                    if len(description.encode("utf-8")) > 220:
+                        raise ValueError(f"Персонаж {slot + 1}: сократите описание голоса до одной короткой фразы о тембре и манере речи.")
+                    key = f"drama_role_{slot}"
+                    words = str(role.get("transcript") or "").strip()
+                    if role.get("ref_saved") or key in files:
+                        if not drama["clone"]:
+                            raise ValueError(f"Персонаж {slot + 1}: установите ноды клонирования Drama 3.")
+                        if not words and not asr_name:
+                            raise ValueError(f"Персонаж {slot + 1}: впишите расшифровку образца или подключите Qwen3-ASR.")
+                    cast[slot] = {"audio": "", "transcript": words, "description": description}
+                for slot in sorted(used_slots):
+                    cast[slot]["audio"] = await sample(f"drama_role_{slot}", roles[slot].get("ref_saved"))
+            else:
+                if p.get("ref_saved") or "ref" in files:
+                    if not drama["clone"]:
+                        raise ValueError("В ComfyUI не загружены ноды клонирования Drama 3.")
+                    if not transcript and not asr_name:
+                        raise ValueError("Для клонирования впишите точную расшифровку или подключите Qwen3-ASR.")
+                ref = await sample("ref", p.get("ref_saved"))
+                if p.get("drama_mode") == "clone" and not ref:
+                    raise ValueError("Загрузите образец для клонирования.")
+            graph = voicelab.drama3_graph(text, p, model_name, codec_name, ref, transcript, asr_name, cast=cast)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if render.get("cancel"):
+            return web.json_response({"error": "Остановлено"}, status=499)
+        stages = {
+            "Drama3Loader": "load", "Drama3CodecLoader": "load", "Drama3LoadReferenceAudio": "reference",
+            "Drama3EncodeVoice": "reference", "Qwen3ASRLoader": "asr", "Qwen3ASRTranscribe": "asr",
+            "Drama3Generate": "synthesize", "Drama3Decode": "decode", "SaveAudio": "save",
+        }
+        render["nodes"] = {node: stages.get(spec["class_type"], "load") for node, spec in graph.items()}
+        await self.stop_llm()
+        if render.get("cancel"):
+            return web.json_response({"error": "Остановлено"}, status=499)
+        render["stage"] = "queued"
+        status, res = await self.comfy_json("POST", "/prompt", json={"prompt": graph, "client_id": CLIENT_ID})
+        if status != 200:
+            return web.json_response({"error": comfy_error_text(res)}, status=400)
+        pid = render["pid"] = self.voice_pid = res["prompt_id"]
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 2400
+        cancel_sent = False
+        queue_check = loop.time() + 3
+        while loop.time() < end:
+            if render.get("cancel") and not cancel_sent:
+                await self.cancel_drama3_prompt(render)
+                cancel_sent = True
+            if cancel_sent:
+                _, queue = await self.comfy_json("GET", "/queue")
+                if all(item[1] != pid for key in ("queue_running", "queue_pending") for item in (queue or {}).get(key, [])):
+                    return web.json_response({"error": "Остановлено"}, status=499)
+                await asyncio.sleep(1)
+                continue
+            await asyncio.sleep(1.5)
+            if render.get("cancel"):
+                continue
+            _, hist = await self.comfy_json("GET", f"/history/{pid}")
+            entry = (hist or {}).get(pid)
+            if not entry:
+                if render["stage"] == "queued" and loop.time() >= queue_check:
+                    queue_check = loop.time() + 4
+                    _, queue = await self.comfy_json("GET", "/queue")
+                    if render["stage"] == "queued" and any(item[1] == pid for item in (queue or {}).get("queue_running", [])):
+                        render["stage"] = "load"
+                continue
+            st = entry.get("status", {})
+            if st.get("status_str") == "error":
+                msgs = [m[1].get("exception_message", "") for m in st.get("messages", []) if m[0] == "execution_error"]
+                return web.json_response({"error": "Не удалось сделать Fish Audio Drama 3: " + ((msgs[0] if msgs else "ошибка ComfyUI")[:600])}, status=500)
+            audio = next((f for out in entry.get("outputs", {}).values() for f in out.get("audio", [])), None)
+            if audio:
+                render["stage"] = "save"
+                async with self.session.get(self.comfy + "/view", params={"filename": audio["filename"], "subfolder": audio.get("subfolder", ""), "type": audio.get("type", "output")}) as r:
+                    r.raise_for_status()
+                    data = await r.read()
+                meta = {"mode": "drama3", "text": text[:400], "seed": graph["6"]["inputs"]["seed"], "steps": None,
+                        "params": {k: v for k, v in p.items() if k not in ("text", "render_id")}}
+                if p.get("drama_mode") == "dialog" and p.get("drama_preview") is True:
+                    meta["name"] = "Проба двух голосов"
+                    meta["params"]["effective_max_frames"] = graph["6"]["inputs"]["max_frames"]
+                take = self.voices.add_take(data, Path(audio["filename"]).suffix or ".flac", meta)
+                return web.json_response(take)
+        await self.cancel_drama3_prompt(render)
+        return web.json_response({"error": "Озвучка Fish Audio Drama 3 заняла слишком много времени"}, status=504)
+
     async def h_voice_generate(self, req):
         """One speech: mode design / clone / dialog. Blocks until ComfyUI is done (the first run also downloads the model: minutes)."""
         if self.rh():
@@ -6797,6 +7222,41 @@ class App:
             return web.json_response({"error": "Напишите, что должен сказать голос"}, status=400)
         if len(text) > 20000:
             return web.json_response({"error": "Текст слишком длинный (до 20 000 знаков)"}, status=400)
+        raws = {}
+        async def sample(key, saved_id):
+            if saved_id and str(saved_id).startswith("take:"):
+                f = self.voices.out_path(str(saved_id)[5:])
+                if not f: raise web.HTTPBadRequest(text="Этого варианта больше нет: он удалён")
+                raws[key] = f.read_bytes(); return await self.voice_upload(raws[key], f.suffix)
+            if saved_id:
+                f = self.voices.path(str(saved_id))
+                if not f: raise web.HTTPBadRequest(text="Этого сохранённого голоса больше нет")
+                raws[key] = f.read_bytes(); return await self.voice_upload(raws[key], f.suffix)
+            if key in files:
+                if files[key][0] not in voicelab.AUD_EXT: raise web.HTTPBadRequest(text="Нужен звуковой файл (mp3, wav, flac, m4a, ogg)")
+                raws[key] = files[key][1]; return await self.voice_upload(raws[key], files[key][0])
+            return ""
+        async def words_of(key, typed):
+            typed = str(typed or "").strip()[:1000]
+            if typed or key not in raws: return typed
+            await self.llm_variant()
+            if not self.speech_status()["ready"]:
+                raise web.HTTPBadRequest(text="Впишите точную расшифровку образца вручную.")
+            try: result, _, _ = await speech.transcribe(self.llm.root, raws[key], "auto", self.config.get("whisper_dir"))
+            except Exception as e: raise web.HTTPBadRequest(text="Не удалось распознать слова в образце: " + str(e)[:200])
+            if not result: raise web.HTTPBadRequest(text="В образце не слышно слов.")
+            return result[:1000]
+        if mode == "drama3":
+            if getattr(self, "drama3_render", None):
+                return web.json_response({"error": "Fish Audio уже озвучивает другую задачу."}, status=409)
+            render = {"id": str(p.get("render_id") or uuid.uuid4().hex)[:64], "stage": "prepare", "nodes": {}}
+            self.drama3_render = render
+            try:
+                return await self.generate_drama3(render, text, p, files, sample)
+            finally:
+                if getattr(self, "voice_pid", None) == render.get("pid"):
+                    self.voice_pid = None
+                self.drama3_render = None
         if mode == "vc":
             vc_info = await self.voice_vc_info()
             if not vc_info:
@@ -7152,6 +7612,60 @@ class App:
 
     async def h_library(self, _req):
         return web.json_response([self.public(x) for x in self.library.items])
+
+    async def h_library_import_video(self, req):
+        """Store a separate, local copy of an uploaded video in the Library."""
+        form = await req.multipart()
+        duration_field = await form.next()
+        try:
+            duration = float(await duration_field.text()) if duration_field and duration_field.name == "duration" else 0
+        except ValueError:
+            duration = 0
+        if not math.isfinite(duration) or duration <= 0:
+            return web.json_response({"error": "Не удалось определить длительность видео."}, status=400)
+        video = await form.next()
+        if not video or video.name != "video" or not video.filename:
+            return web.json_response({"error": "Выберите видео с компьютера."}, status=400)
+        original_name = PureWindowsPath(urllib.parse.unquote(video.filename)).name
+        suffix = Path(original_name).suffix.lower()
+        if suffix not in {".mp4", ".mov", ".m4v", ".webm", ".mkv"}:
+            return web.json_response({"error": "Поддерживаются MP4, MOV, M4V, WebM и MKV."}, status=400)
+
+        item_id = uuid.uuid4().hex
+        folder = DATA_DIR / "imported_videos"
+        temporary = folder / f"{item_id}.part"
+        dest = folder / f"{item_id}{suffix}"
+        saved = False
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with temporary.open("xb") as output:
+                while chunk := await video.read_chunk(1024 * 1024):
+                    await asyncio.to_thread(output.write, chunk)
+            ffmpeg = self.ffmpeg()
+            size = await asyncio.to_thread(vmix.probe, ffmpeg, str(temporary)) if ffmpeg else None
+            if not size:
+                return web.json_response({"error": "Не удалось прочитать видео. Попробуйте другой файл или MP4."}, status=400)
+            temporary.replace(dest)
+            item = {
+                "id": item_id, "kind": "video", "mode": "imported", "sub": "С компьютера",
+                "label": original_name[:160], "prompt": "", "ext": suffix[1:],
+                "date": datetime.now().isoformat(timespec="seconds"), "fav": False,
+                "res": f"{size[0]}×{size[1]}", "len": duration,
+                "file": {"type": "local", "path": str(dest), "filename": dest.name},
+            }
+            try:
+                self.library.add(item)
+            except OSError:
+                self.library.items.remove(item)
+                raise
+            saved = True
+            return web.json_response(self.public(item), status=201)
+        except OSError:
+            return web.json_response({"error": "Не удалось сохранить видео. Проверьте свободное место на диске."}, status=500)
+        finally:
+            temporary.unlink(missing_ok=True)
+            if not saved:
+                dest.unlink(missing_ok=True)
 
     async def h_library_patch(self, req):
         item = self.library.get(req.match_info["id"])
@@ -7583,12 +8097,15 @@ class App:
             await resp.write(f"data: {ag.dumps(obj)}\n\n".encode())
 
         try:
-            if self.jobs and not self.remote():   # the agent's model would compete with the video for video memory: wait for the end of the generation, then start by itself
+            def generation_running():
+                return self.jobs or (target == "fish_audio" and getattr(self, "voice_pid", None))
+
+            if generation_running() and not self.remote():   # the agent's model would compete with the video for video memory: wait for the end of the generation, then start by itself
                 waited = 0
-                while self.jobs:
+                while generation_running():
                     if req.transport is None or req.transport.is_closing():   # the user stopped the request or left
                         return resp
-                    await send({"type": "status", "text": f"Идёт генерация видео — агент запустится сам, когда она закончится… (ждём {waited // 60}:{waited % 60:02d})"})
+                    await send({"type": "status", "text": f"Идёт генерация — агент запустится сам, когда она закончится… (ждём {waited // 60}:{waited % 60:02d})"})
                     await asyncio.sleep(3)
                     waited += 3
             variant = await self.llm_variant()
@@ -7618,7 +8135,7 @@ class App:
                 await send({"type": "status", "text": "У этой модели нет файла «зрения» (mmproj) — изображения она не увидит"})
             # frames cut out of a video are the last pictures of a message and are not hero pictures (Picture N)
             ctx["images"] = sum(max(0, len(m.get("images") or []) - int(m.get("frames") or 0)) for m in messages if m["role"] == "user")
-            active = self.skills.active(ag.chat_text(messages), target, ctx.get("model"))
+            active = [] if target == "fish_audio" else self.skills.active(ag.chat_text(messages), target, ctx.get("model"))
             if target == "actor" and not any(s["id"] == "akterskaya-igra" for s in active):
                 # this mode is acting-first: its skill is always on here
                 active += [s for s in self.skills.list() if s["id"] == "akterskaya-igra" and s["mode"] != "off"]
@@ -7627,8 +8144,16 @@ class App:
                 active = [s for s in self.skills.list() if s["id"] in want]
             # the Agent works by the SHORT versions of the skills (the main rules only: SHORT.md); the full texts stay for the screenwriter chat and the chat with hand-picked skills
             short_skills = {s["id"] for s in active if (s["path"] / "SHORT.md").exists()} if target not in ("chat", "script") else set()
-            await send({"type": "skills", "names": [s["name"] for s in active]})
-            system = ag.system_prompt("\n\n".join(self.skills.text(s, short=s["id"] in short_skills) for s in active), target, ctx)
+            if target == "fish_audio":
+                try:
+                    rules = voicelab.DRAMA3_PROMPT.read_text(encoding="utf-8-sig")
+                except OSError as exc:
+                    raise RuntimeError("Не найден файл с правилами чата Fish Audio.") from exc
+                await send({"type": "skills", "names": ["Правила Fish Audio Drama 3"]})
+            else:
+                rules = "\n\n".join(self.skills.text(s, short=s["id"] in short_skills) for s in active)
+                await send({"type": "skills", "names": [s["name"] for s in active]})
+            system = ag.system_prompt(rules, target, ctx)
             if self.remote():   # the real model answers, so it must say who it is (otherwise it repeats «an assistant of the program»)
                 system += (f"\n\nТы работаешь на модели «{self.remote()['model']}», она подключена через интернет-сервис. Если пользователь спрашивает, какая ты модель, "
                            "назови именно её (и разработчика, если знаешь). Не говори, что ты локальная модель программы.")
@@ -8039,8 +8564,15 @@ def build_app(comfy_override=None):
         web.get("/api/reflab/file/{id}/{name}", state.reflab.h_file),
         web.post("/api/reflab/folder", state.h_reflab_folder),
         web.post("/api/reflab/describe", state.h_reflab_describe),
+        web.post("/api/refmodes/describe", state.h_reflab_describe),
         web.get("/api/voice/status", state.h_voice_status),
+        web.get("/api/voice/drama3/status", state.h_drama3_status),
+        web.get("/api/voice/drama3/download", state.h_drama3_download_status),
+        web.post("/api/voice/drama3/download", state.h_drama3_download),
+        web.post("/api/voice/drama3/download/cancel", state.h_drama3_download_cancel),
         web.get("/api/voice/progress", state.h_voice_progress),
+        web.get("/api/voice/drama3/render/{id}", state.h_drama3_render_progress),
+        web.post("/api/voice/drama3/render/{id}/cancel", state.h_drama3_render_cancel),
         web.post("/api/voice/install", state.h_voice_install),
         web.post("/api/voice/generate", state.h_voice_generate),
         web.post("/api/voice/cancel", state.h_voice_cancel),
@@ -8208,6 +8740,7 @@ def build_app(comfy_override=None):
         web.post("/api/results/backfill", state.h_results_backfill),
         web.post("/api/results/clean", state.h_results_clean),
         web.get("/api/library", state.h_library),
+        web.post("/api/library/import-video", state.h_library_import_video),
         web.patch("/api/library/{id}", state.h_library_patch),
         web.delete("/api/library/{id}", state.h_library_delete),
         web.post("/api/library/delete", state.h_library_delete_many),

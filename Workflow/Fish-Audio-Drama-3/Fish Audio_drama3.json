@@ -1,0 +1,141 @@
+{
+  "2": {
+    "inputs": {
+      "model_name": "Fish Audio\\drama3_w4a8experts_bf16.safetensors",
+      "experts": "in RAM",
+      "expert_cache_gb": 0,
+      "second_gpu": "none",
+      "split_layer": 0,
+      "pin_experts": true
+    },
+    "class_type": "Drama3Loader",
+    "_meta": {
+      "title": "Load Drama 3"
+    }
+  },
+  "3": {
+    "inputs": {
+      "codec_name": "Fish Audio\\drama3_codec.safetensors"
+    },
+    "class_type": "Drama3CodecLoader",
+    "_meta": {
+      "title": "Load Drama 3 Codec"
+    }
+  },
+  "4": {
+    "inputs": {
+      "audio": "drama3_example_voice.wav",
+      "trim": true,
+      "length": "20 s"
+    },
+    "class_type": "Drama3LoadReferenceAudio",
+    "_meta": {
+      "title": "Load Reference Audio"
+    }
+  },
+  "5": {
+    "inputs": {
+      "transcript": [
+        "10",
+        0
+      ],
+      "codec": [
+        "3",
+        0
+      ],
+      "audio": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "Drama3EncodeVoice",
+    "_meta": {
+      "title": "Drama 3 Encode Voice"
+    }
+  },
+  "6": {
+    "inputs": {
+      "text": "[sighs] I told you this would happen. We should have left an hour ago. [laughs] But fine, I suppose a little adventure never hurt anyone.",
+      "seed": 1,
+      "temperature": 1,
+      "top_p": 0.9,
+      "top_k": 0,
+      "max_frames": 0,
+      "split_long_text": true,
+      "speakers": "one take per line",
+      "voice_guidance": 0,
+      "model": [
+        "2",
+        0
+      ],
+      "voices.voice0": [
+        "5",
+        0
+      ]
+    },
+    "class_type": "Drama3Generate",
+    "_meta": {
+      "title": "Drama 3 Generate"
+    }
+  },
+  "7": {
+    "inputs": {
+      "shorten_long_pauses": true,
+      "codec": [
+        "3",
+        0
+      ],
+      "codes": [
+        "6",
+        0
+      ]
+    },
+    "class_type": "Drama3Decode",
+    "_meta": {
+      "title": "Drama 3 Decode"
+    }
+  },
+  "8": {
+    "inputs": {
+      "filename_prefix": "drama3/drama3",
+      "audio": [
+        "7",
+        0
+      ]
+    },
+    "class_type": "SaveAudio",
+    "_meta": {
+      "title": "Save Audio (FLAC) (DEPRECATED)",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "9": {
+    "inputs": {
+      "model_name": "qwen3_asr_1.7b_bf16.safetensors"
+    },
+    "class_type": "Qwen3ASRLoader",
+    "_meta": {
+      "title": "Load Qwen3-ASR"
+    }
+  },
+  "10": {
+    "inputs": {
+      "language": "auto",
+      "context": "",
+      "max_new_tokens": 4096,
+      "model": [
+        "9",
+        0
+      ],
+      "audio": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "Qwen3ASRTranscribe",
+    "_meta": {
+      "title": "Qwen3-ASR Transcribe"
+    }
+  }
+}

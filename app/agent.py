@@ -81,7 +81,7 @@ IMAGE_SKILLS = {"plist": "krea-2", "krea": "krea-2", "fluxt": "flux2-klein", "qw
                 "qwen": "qwen-image-2-1-director-prompt", "h3t": "minimax-h3-image", "h3e": "minimax-h3-image", "sheet": "karta-personazha", "sheet6": "karta-personazha",
                 "story": "storyboard", "outpaint": "qwen-image-2-1-director-prompt", "inpaint": "qwen-image-2-1-director-prompt"}
 SCRIPT_SKILLS = ("rezhisser-scenarist", "akterskaya-igra", "drama-minimax-h3")   # the three pillars of the screenwriter chat; the director is the main one
-AGENT_TARGETS = ("chat", "script", "video", "lipsync", "refs", "actor", "swap", "action", "actionsc", "long", "icon") + tuple(IMAGE_SKILLS)
+AGENT_TARGETS = ("chat", "fish_audio", "script", "video", "lipsync", "refs", "actor", "swap", "action", "actionsc", "long", "icon") + tuple(IMAGE_SKILLS)
 # long extra reference files that would not fit next to the rest into the model's context
 SKIP_REFS = {"platform-adapters.md", "long-form-writing.md", "h3-format.md"}
 
@@ -331,6 +331,42 @@ def system_prompt(skills_text, target, ctx):
     """App rules first (they decide the output format), then the skills."""
     dur = ctx.get("duration")
     n_img = ctx.get("images", 0)
+    image_card_names = []
+    if target in ("qwen", "h3e", "story", "sheet", "sheet6"):
+        image_cards = ctx.get("image_refmodes")
+        if isinstance(image_cards, list):
+            for card in image_cards[:9]:
+                if not isinstance(card, dict):
+                    continue
+                name = str(card.get("name") or "").strip()
+                if name and len(name) <= 60 and not any(char.isspace() for char in name):
+                    image_card_names.append("@" + name)
+    if target == "fish_audio":
+        mode = ctx.get("fish_mode")
+        if mode == "dialog":
+            try:
+                roles = max(2, min(16, int(ctx.get("fish_roles", 2))))
+            except (TypeError, ValueError):
+                roles = 2
+            output = (f"Открыта вкладка «Диалог», настроено персонажей: {roles}. "
+                      f"Каждую реплику начинай с номера роли от 1 до {roles} и двоеточия: «1: Текст». "
+                      "Сохраняй соответствие номеров персонажам. Для готового диалога нужны реплики минимум двух ролей. "
+                      "Если возраст и тембр уже заданы в карточке персонажа, используй в репликах только короткие ремарки подачи. "
+                      "Если ролей больше, попроси пользователя добавить их во вкладке.")
+        elif mode == "clone":
+            output = "Открыта вкладка «Клонировать голос». Подготовь произносимый целевой текст без номеров ролей. Расшифровку образца используй только как контекст."
+        else:
+            output = "Открыта вкладка «Новый голос». Подготовь текст для одного голоса без номеров ролей."
+        return ("Ты режиссёр озвучки Fish Audio Drama 3 в Minimax H3 Workspace. Помогай готовить сценарии, "
+                "эмоциональную подачу и диалоги. Коротко обсуждай варианты на языке пользователя. "
+                "Когда пользователь просит подготовить реплики, сохраняй произносимые слова и порядок; "
+                "добавляй озвучиваемую разметку. Новый текст сочиняй только по просьбе пользователя. "
+                "Для других языков используй соответствующий тег вместо [language: ru].\n\n"
+                "Руководство Fish Audio Drama 3:\n" + skills_text + "\n\n"
+                "Правила передачи текста в Workspace имеют приоритет над форматом таблицы в руководстве. "
+                "Весь готовый текст для вставки помещай в один блок ```prompt. Только реплики и разметка Drama 3 внутри блока; "
+                "пояснения и советы оставляй снаружи. Если только обсуждаете сценарий и текст ещё не готов, блок не нужен. "
+                + output)
     if target == "chat":
         import datetime as _dt
         _n = _dt.datetime.now()
@@ -478,7 +514,7 @@ def system_prompt(skills_text, target, ctx):
             "композиция, свет). Одна правка за раз.\n"
             "- Ответ: один английский блок prompt, подробный. Негатив не выводи. Размеры и настройки не выводи; одной строкой подскажи "
             "формат кадра и размер (8 или 16 МП; 4 МП даёт зерно), не больше 5 картинок.\n"
-            + ("- КАРТИНОК В ЧАТЕ НЕТ: попроси приложить их (скрепка или «Из Библиотеки»), не выдумывай." if not n_img else ""))
+            + ("- КАРТИНОК В ЧАТЕ НЕТ: попроси приложить их (скрепка или «Из Библиотеки»), не выдумывай." if not n_img and not image_card_names else ""))
     elif target == "qwent":
         mode_rules = (
             "Режим приложения: КАРТИНКА ПО ТЕКСТУ (Qwen Image 2.1, раздел «Картинка по тексту», модель Qwen 2.1). Нужен промпт "
@@ -491,12 +527,13 @@ def system_prompt(skills_text, target, ctx):
         mode_rules = (
             "Режим приложения: ПРАВКА КАРТИНКИ (Qwen Image 2.1, раздел «Правка картинки»). Пользователь прикладывает к чату "
             "картинку (Picture 1), которую надо изменить, и пишет, что поменять. Используй скилл Qwen Image для формулировки.\n"
-            "- Если картинки в чате нет, попроси приложить её (скрепка внизу или «Из Библиотеки»), не выдумывай.\n"
             "- Ответ: один английский блок prompt с инструкцией правки: что изменить и что обязательно сохранить "
             "(лицо, причёска, одежда, поза, композиция, свет). Одна правка за раз. Если приложено несколько картинок: <image1> "
             "первая (её меняем), остальные (<image2>, <image3>) это референсы (герой, предмет, одежда, место): ссылайся на них "
             "по номеру, например «put the character from <image2> into the scene of <image1>».\n"
-            "- RGBA, мультиреференс, размеры и другие настройки не выводи: в приложении их нет. Без видео-терминов.")
+            "- RGBA, мультиреференс, размеры и другие настройки не выводи: в приложении их нет. Без видео-терминов."
+            + ("\n- Если картинки в чате нет, попроси приложить её (скрепка внизу или «Из Библиотеки»), не выдумывай."
+               if not n_img and not image_card_names else ""))
     elif target == "outpaint":
         mode_rules = (
             "Режим приложения: РАСШИРЕНИЕ ИЗОБРАЖЕНИЯ (Outpaint, Qwen Image 2.1, раздел «Редактирование» → «Расширение»). "
@@ -866,6 +903,19 @@ def system_prompt(skills_text, target, ctx):
                           "В КАЖДОЙ сцене называй героя как @имя заново.\n\n" + rm_rules + "\n\n" + mode_rules)
         else:
             mode_rules += "\n\n" + rm_rules
+    first_rule = ("Общайся на языке пользователя, коротко и по делу. Если не хватает критичного "
+                  "(что происходит, кто говорит, текст реплик) - задай 1-2 конкретных вопроса. Иначе сразу пиши промпт.")
+    if image_card_names:
+        first_rule = (
+            "Сразу верни готовый английский промпт. Пользователь уже выбрал карточки Reference Mode: "
+            + ", ".join(image_card_names) + ". Фотографии доступны генератору, даже когда чат показывает 0 картинок. "
+            "Запрос про героя из Reference Mode при одной карточке автоматически означает эту карточку. "
+            "Включи в промпт её точный токен @имя и описанное пользователем действие и место. "
+            "Дополнительных фото или подтверждения не требуется. Для карточек используй @имя, "
+            "а номера картинок оставь отдельно приложенным файлам. Сохрани внешность из карточки. "
+            "Если описано новое действие или место и отдельного исходного фото нет, опиши новую сцену с выбранной карточкой. "
+            "Это правило важнее примеров из скиллов."
+        )
     intro = ("Ты - агент-художник внутри приложения Minimax H3 Workspace. Пользователь описывает картинку или правку, может приложить "
              "картинки. Ты пишешь готовый промпт для модели картинок по правилам скилла ниже."
              if target in IMAGE_SKILLS else
@@ -882,7 +932,7 @@ def system_prompt(skills_text, target, ctx):
     return f"""{intro}
 
 ПРАВИЛА ПРИЛОЖЕНИЯ (важнее указаний скиллов о формате ответа):
-1. Общайся на языке пользователя, коротко и по делу. Если не хватает критичного (что происходит, кто говорит, текст реплик) - задай 1-2 конкретных вопроса. Иначе сразу пиши промпт.
+1. {first_rule}
 2. Итоговый промпт выдай РОВНО ОДНИМ блоком кода с меткой prompt:
 ```prompt
 ...промпт...

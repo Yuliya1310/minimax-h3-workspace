@@ -1,4 +1,4 @@
-"""Voice Lab: voices and speech with OmniVoice (ComfyUI-OmniVoice-TTS node pack).
+"""Voice Lab: voices and speech with OmniVoice and Fish Audio Drama 3.
 
 Four ways, all built here as ComfyUI graphs (the server runs them):
   design - a voice made from a description (gender, age, pitch, accent);
@@ -6,7 +6,9 @@ Four ways, all built here as ComfyUI graphs (the server runs them):
   dialog - a conversation: every line is read by its own voice (2-4 speakers, a sample per speaker).
 Saved voices (a short sample + a name) live in data/voicelab/voices; the last results in data/voicelab/out.
 """
+from copy import deepcopy
 import json
+import math
 import re
 import shutil
 import uuid
@@ -26,6 +28,38 @@ MAX_UPLOAD = 60 * 1024 * 1024
 MAX_SPEAKERS = 4
 KEEP_TAKES = 60          # the newest not-starred takes kept on disk
 SHORT_TEXT_WORDS = 45    # the clone node has no chunking: longer text goes to the long-text node
+
+DRAMA3_MAX_SPEAKERS = 16
+DRAMA3_SPEAKER_MODES = ("one take per line", "one take per line, hearing the line before", "one take per speaker", "together")
+DRAMA3_REFERENCE_LENGTHS = ("5 s", "10 s", "15 s", "20 s", "30 s")
+DRAMA3_NODES = ("Drama3Loader", "Drama3CodecLoader", "Drama3Generate", "Drama3Decode", "SaveAudio")
+DRAMA3_CLONE_NODES = ("Drama3LoadReferenceAudio", "Drama3EncodeVoice")
+DRAMA3_ASR_NODES = ("Qwen3ASRLoader", "Qwen3ASRTranscribe")
+_DRAMA3_PATH = Path("Workflow") / "Fish-Audio-Drama-3" / "Fish Audio_drama3.json"
+_APP_DIR = Path(__file__).resolve().parent
+DRAMA3_WORKFLOW = _APP_DIR / _DRAMA3_PATH
+if not DRAMA3_WORKFLOW.is_file():
+    DRAMA3_WORKFLOW = _APP_DIR.parent / _DRAMA3_PATH
+
+# Published model variants shared by the setup guide and the downloader.
+_DRAMA3_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
+_DRAMA3_ASR_REPO = "PedroMarinhoDev/Qwen3-ASR-ComfyUI"
+DRAMA3_FILES = {
+    filename: {"group": group, "folder": folder, "label": label, "size": size,
+               "page": f"https://huggingface.co/{repo}/blob/main/{filename}",
+               "url": f"https://huggingface.co/{repo}/resolve/main/{filename}"}
+    for filename, group, folder, label, size, repo in (
+        ("drama3_w4a8experts_bf16.safetensors", "models", "diffusion_models", "W4A8 · около 32 ГБ RAM", 24.6, _DRAMA3_REPO),
+        ("drama3_w6a8experts_bf16.safetensors", "models", "diffusion_models", "W6A8 · около 40 ГБ RAM", 32.7, _DRAMA3_REPO),
+        ("drama3_int8experts_bf16.safetensors", "models", "diffusion_models", "INT8 · около 48 ГБ RAM", 38.7, _DRAMA3_REPO),
+        ("drama3_fp8experts_bf16.safetensors", "models", "diffusion_models", "FP8 · около 48 ГБ RAM, видеокарта 24 ГБ", 38.6, _DRAMA3_REPO),
+        ("drama3_codec.safetensors", "codecs", "vae", "Кодек Drama 3", 1.6, _DRAMA3_REPO),
+        ("qwen3_asr_0.6b_bf16.safetensors", "asr", "asr", "Qwen3-ASR 0.6B · быстрее", 1.6, _DRAMA3_ASR_REPO),
+        ("qwen3_asr_1.7b_bf16.safetensors", "asr", "asr", "Qwen3-ASR 1.7B · крупнее", 4.1, _DRAMA3_ASR_REPO),
+    )
+}
+
+DRAMA3_PROMPT = DRAMA3_WORKFLOW.with_name("ГЕНЕРАЛЬНЫЙ_ПРОМПТ.md")
 
 QUALITY = {"fast": 16, "normal": 32, "best": 64}
 
@@ -94,6 +128,129 @@ def instruct(p):
 def _save(g, src, p=None, prefix="H3Workspace/voice/voice"):
     q = _pick((p or {}).get("mp3"), ("V0", "128k", "320k"), "V0")
     g["90"] = {"class_type": "SaveAudioMP3", "inputs": {"audio": [src, 0], "filename_prefix": prefix, "quality": q}}
+    return g
+
+
+def load_drama3_workflow():
+    try:
+        return json.loads(DRAMA3_WORKFLOW.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Не найден workflow Fish Audio Drama 3: {DRAMA3_WORKFLOW}") from e
+
+
+def drama3_dialog_lines(text, count):
+    """Normalize numbered lines or native tags to zero-based speaker slots."""
+    if not 2 <= count <= DRAMA3_MAX_SPEAKERS:
+        raise ValueError("Добавьте от 2 до 16 персонажей.")
+    lines = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"\s*(?:(\d{1,2})\s*:|<\|speaker:(\d{1,2})\|>)\s*(.+?)\s*", line)
+        if not match or not match[3].strip():
+            raise ValueError(f"Строка {number}: начните реплику с номера персонажа и двоеточия, например «1: Привет!»")
+        slot = int(match[1]) - 1 if match[1] is not None else int(match[2])
+        if not 0 <= slot < count:
+            raise ValueError(f"Строка {number}: персонаж {slot + 1} не добавлен.")
+        # A Markdown hard-break escape after the language tag is formatting, not dialogue.
+        line = re.sub(r"(\[language:\s*[a-z-]+\])\s*\\$", r"\1", match[3], flags=re.I)
+        lines.append((slot, line))
+    if len({slot for slot, _ in lines}) < 2:
+        raise ValueError("В диалоге должны быть реплики хотя бы двух персонажей.")
+    return lines
+
+
+def drama3_direction(value):
+    text = " ".join(str(value or "").split())[:500].replace("[", "").replace("]", "").strip()
+    return f"[{text}] " if text else ""
+
+
+def drama3_dialog_direction(description, line):
+    role = drama3_direction(description).strip().strip("[]")
+    if not role:
+        return line
+    inline = re.match(r"^\[([^\[\]]+)\]\s*", line)
+    if not inline or re.match(r"(?:language:|laughs\b|sighs\b|sniffs\b|sobs\b|sobbing\b|gasps\b|takes a\b|a .*?(?:laugh|gasp|sigh)\b)", inline[1], re.I):
+        return f"[{role}] {line}"
+    parts = {}
+    for item in (role + "," + inline[1]).split(","):
+        item = item.strip()
+        if item:
+            parts.setdefault(item.casefold(), item)
+    return f"[{', '.join(parts.values())}] {line[inline.end():]}"
+
+
+def drama3_dialog_frame_limit(lines):
+    """Limit silence/repeats by budgeting for the longest spoken line, excluding cues."""
+    seconds = 0.0
+    for _, line in lines:
+        spoken = re.sub(r"\[[^\]]*\]|</?whisper>", "", line, flags=re.I)
+        words = len(re.findall(r"\b\w+\b", spoken))
+        pauses = spoken.count("...") + spoken.count("…")
+        seconds = max(seconds, 1.6 + 0.52 * words + 0.35 * pauses)
+    return min(420, max(145, math.ceil(21.5 * seconds)))
+
+
+def drama3_graph(text, p, model_name, codec_name, ref_name="", transcript="", asr_name="", *, cast=None):
+    """Build the Drama 3 graph from the user's verified ComfyUI workflow.
+
+    A reference is optional: without it Drama 3 invents a voice; with it the
+    workflow encodes the supplied voice.  The ASR node is kept only when an
+    audio sample is present and the transcript was not supplied manually.
+    """
+    g = load_drama3_workflow()
+    loader = g["2"]["inputs"]
+    loader.update(model_name=model_name, pin_experts=False)
+    loader["expert_cache_gb"] = _num(p.get("expert_cache_gb"), 0, 256, loader["expert_cache_gb"])
+    g["3"]["inputs"]["codec_name"] = codec_name
+    dialog_lines = drama3_dialog_lines(text, len(cast)) if cast is not None else None
+    if dialog_lines is not None:
+        text = "\n".join(f"<|speaker:{slot}|> {drama3_dialog_direction(cast[slot].get('description'), line)}"
+                         for slot, line in dialog_lines)
+    elif not ref_name:
+        direction = drama3_direction(p.get("voice_description"))
+        if direction:
+            text = "\n".join(direction + line if line.strip() else line for line in text.split("\n"))
+    gen = g["6"]["inputs"]
+    speakers = _pick(p.get("speakers"), DRAMA3_SPEAKER_MODES, gen["speakers"])
+    frame_limit = int(_num(p.get("max_frames"), 0, 8192, gen["max_frames"]))
+    if dialog_lines and not frame_limit and speakers == "one take per line":
+        frame_limit = drama3_dialog_frame_limit(dialog_lines)
+    gen.update(text=text,
+               seed=int(_num(p.get("seed"), 0, 2147483647, gen["seed"])),
+               temperature=_num(p.get("temperature"), 0, 2, gen["temperature"]),
+               top_p=_num(p.get("top_p"), 0.05, 1, gen["top_p"]),
+               top_k=int(_num(p.get("top_k"), 0, 4096, gen["top_k"])),
+               max_frames=frame_limit,
+               split_long_text=_flag(p.get("split_long_text"), gen["split_long_text"]),
+               speakers=speakers,
+               voice_guidance=0)
+    decode = g["7"]["inputs"]
+    decode["shorten_long_pauses"] = _flag(p.get("shorten_long_pauses"), decode["shorten_long_pauses"])
+    g["8"]["inputs"]["filename_prefix"] = "H3Workspace/voice/drama3"
+    templates = {node_id: g.pop(node_id) for node_id in ("4", "5", "9", "10")}
+    gen.pop("voices.voice0", None)
+    cast_refs = cast if cast is not None else [{"audio": ref_name, "transcript": transcript}]
+    for slot, role in enumerate(cast_refs):
+        if not role.get("audio"):
+            continue
+        audio_id, voice_id, asr_id = ("4", "5", "10") if cast is None else (
+            str(100 + 3 * slot), str(101 + 3 * slot), str(102 + 3 * slot))
+        audio = g[audio_id] = deepcopy(templates["4"])
+        ref = audio["inputs"]
+        ref.update(audio=role["audio"], trim=_flag(p.get("reference_trim"), ref["trim"]),
+                   length=_pick(p.get("reference_length"), DRAMA3_REFERENCE_LENGTHS, ref["length"]))
+        voice = g[voice_id] = deepcopy(templates["5"])
+        voice["inputs"]["audio"] = [audio_id, 0]
+        gen[f"voices.voice{slot}"] = [voice_id, 0]
+        if role.get("transcript"):
+            voice["inputs"]["transcript"] = role["transcript"]
+        else:
+            g["9"] = templates["9"]
+            g["9"]["inputs"]["model_name"] = asr_name
+            asr = g[asr_id] = deepcopy(templates["10"])
+            asr["inputs"]["audio"] = [audio_id, 0]
+            voice["inputs"]["transcript"] = [asr_id, 0]
     return g
 
 

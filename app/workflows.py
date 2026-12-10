@@ -2041,14 +2041,16 @@ def qwen_edit_graph(m, prompt, image, megapixels, seed, size=None, extras=()):
     return _qwen_base(m, image, megapixels, prompt, seed, size, extras)
 
 
-def qwen_inpaint_graph(m, prompt, image, crop, mask, x, y, megapixels, seed, size=None, *, fill_color=None, feather=8):
+def qwen_inpaint_graph(m, prompt, image, crop, mask, x, y, megapixels, seed, size=None, *, fill_color=None, feather=8, crisp=False):
     """Local edit like the proven crop-and-stitch inpainting: Qwen Image 2.1 redraws only the masked area.
     `crop`/`mask` are the picture cut around the painted region (client-side), `x`/`y` its place in the original
     `image`, `size` = (width, height) of that crop. The crop is scaled to ~megapixels for the model, so the redrawn
     patch comes back at that size: it MUST be scaled back to the size of the crop before it is pasted at x,y
     (without it the patch lands enlarged and shifted). The mask keeps the size of the crop."""
-    prompt = prompt.rstrip() + (" Keep the line art, outlines, shading and colors of the surrounding picture; "
-                                "the redrawn part must continue the existing lines seamlessly.")
+    edges = (" Keep the new object edges sharply defined with no blurred or dark halo; match the surrounding style."
+             if crisp else " Keep the line art, outlines, shading and colors of the surrounding picture; "
+                           "the redrawn part must continue the existing lines seamlessly.")
+    prompt = prompt.rstrip() + edges
     g, stages = _qwen_base(m, crop, megapixels, prompt, seed)
     g["19"] = {"class_type": "InvertMask", "inputs": {"mask": ["21", 1]}}   # LoadImage's MASK is 1-alpha: invert = «painted area»
     blend_mask = ["19", 0]
@@ -2492,6 +2494,7 @@ def icons_api_graph(base, o):
             put(i, "value", int(sz[0]))
         for i in ("185", "210"):
             put(i, "value", int(sz[1]))
+    with_background = o["mode"] == "image" and o.get("with_background")
     out = {"image": ("92", "133", "137", "242"), "video": ("191", "192", "245")}
     if o["mode"] == "image":
         put("114", "image", o["image"])
@@ -2508,6 +2511,11 @@ def icons_api_graph(base, o):
             put(i, "value", o.get("bg") == k)
         put("167", "value", bool(o.get("cutbg")))
         want = {"92": True, "133": bool(o.get("png")), "137": bool(o.get("webp")), "242": bool(o.get("telegram"))}
+        if with_background:
+            want = {"92": True}
+            # Compose transparent sources without evaluating the optional RMBG branch.
+            put("130", "mask", ["127", 0])
+            put("92", "format", "mp4")
     else:
         put("214", "file", o["video"])
         put("191", "filename_prefix", folder + "/alpha_frames/frame")
@@ -2554,7 +2562,7 @@ def icons_api_graph(base, o):
         stage.update({"mo:" + k: v for k, v in rstages.items()})
         stage["mo:trim"] = "decode"
     stages = {i: stage[i] for i in need if i in stage}
-    return g, stages, need
+    return ({i: n for i, n in g.items() if i in need} if with_background else g), stages, need
 
 
 # ---------- 3D model from one picture (her two ComfyUI graphs: TripoSplat «Точно» and Trellis 2 «Чисто», API format in graphs3d/) ----------
