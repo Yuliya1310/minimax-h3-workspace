@@ -7510,70 +7510,48 @@ class App:
             await self.broadcast({"type": "interrupted", "prompt_id": jid})
 
     async def jobs_watchdog(self):
-        """Kill jobs that ComfyUI has lost: e.g. it was restarted while the app waited for events that will
-        never come («Ждёт, пока освободится ComfyUI» forever). A job sitting in ComfyUI's queue is legitimately
-        waiting, so only a job ABSENT from the queue and from the history is stale."""
         while True:
             await asyncio.sleep(60)
+            if self.rh() or not self.jobs:
+                continue
+            await self.check_missing_jobs(asyncio.get_running_loop().time())
+
+    async def check_missing_jobs(self, now):
+        # A long step may emit no progress for minutes. An ID still in ComfyUI's queue is not lost.
+        timeout = aiohttp.ClientTimeout(total=10)
+        try:
+            status, queue = await self.comfy_json("GET", "/queue", timeout=timeout)
+            if status != 200 or not isinstance(queue, dict):
+                return
+            running, pending = queue.get("queue_running"), queue.get("queue_pending")
+            if not isinstance(running, list) or not isinstance(pending, list):
+                return
+            queued_ids = {str(item[1]) for item in running + pending}
+        except Exception:
+            return
+        for pid, job in list(self.jobs.items()):
+            if job.get("task") or pid in queued_ids:
+                continue
+            started = job.get("t0", now)
+            state = job.get("state")
+            queued_missing = state == "queued" and now - started > 240
+            running_missing = state == "running" and now - job.get("last_ev", started) > 900
+            if not (queued_missing or running_missing):
+                continue
             try:
-                if self.rh() or not self.jobs:
+                status, history = await self.comfy_json("GET", f"/history/{pid}", timeout=timeout)
+                if status != 200 or not isinstance(history, dict) or self.jobs.get(pid) is not job:
                     continue
-                _, q = await self.comfy_json("GET", "/queue", timeout=aiohttp.ClientTimeout(total=10))
-                queued_ids = {str(item[1]) for item in (q or {}).get("queue_running", []) + (q or {}).get("queue_pending", [])}
+                if pid in history:
+                    continue   # jobs_poller collects finished results and reports ComfyUI errors
+                # A fresh event after the queue snapshot means the job is still live.
+                if job.get("state") != state or job.get("last_ev", started) >= now:
+                    continue
+                message = ("ComfyUI это задание не получил (скорее всего, он перезапускался)."
+                           if queued_missing else "Задание пропало из очереди и истории ComfyUI.")
+                await self._stale_job(job, message + " Отправьте генерацию ещё раз.")
             except Exception:
-                continue   # ComfyUI unreachable or restarting: not the watchdog's case
-            now = asyncio.get_event_loop().time()
-            for pid, job in list(self.jobs.items()):
-                if job.get("task"):   # cloud (RunningHub) jobs are watched by their own poller
-                    continue
-                age, silent = now - job.get("t0", now), now - job.get("last_ev", job.get("t0", now))
-                if pid in queued_ids:
-                    if job["state"] == "running" and silent > 600:
-                        # ComfyUI still holds the job but has been silent for 10 minutes: a hung node.
-                        # (Legit quiet phases like loading a huge model from disk are covered by the threshold.)
-                        if self.process:   # managed engine: restart it, like «Остановить генерацию» does
-                            text = "Генерация зависла: ComfyUI молчит больше 10 минут. Перезапускаем движок, это займёт около минуты."
-                            self.note_error(text)
-                            await self.broadcast({"type": "notice", "text": text})
-                            try:
-                                await asyncio.to_thread(self.process.stop)
-                                await asyncio.to_thread(self.process.start)
-                                await self.wait_comfy()
-                            except Exception as e:
-                                self.note_error(f"Не удалось перезапустить движок после зависания: {e}")
-                            for jid, j in list(self.jobs.items()):
-                                if not j.get("task"):
-                                    self.jobs.pop(jid, None)
-                                    await self.broadcast({"type": "error" if jid == pid else "interrupted",
-                                                          "prompt_id": jid,
-                                                          **({"message": "Генерация зависла в ComfyUI и была снята при перезапуске движка. "
-                                                                          "Отправьте её ещё раз."} if jid == pid else {})})
-                        else:
-                            await self._stale_job(job, "Генерация зависла в вашем ComfyUI (больше 10 минут без ответа). "
-                                                       "Закройте окно ComfyUI и запустите его заново, затем отправьте генерацию ещё раз.")
-                    continue
-                if job["state"] == "queued" and age > 240:
-                    _, hist = await self.comfy_json("GET", f"/history/{pid}")
-                    if (hist or {}).get(pid):   # it actually finished while nobody watched: collect the result
-                        try:
-                            await self.finish_job(job)
-                        except Exception:
-                            self.jobs.pop(pid, None)
-                            await self.broadcast({"type": "interrupted", "prompt_id": pid})
-                    else:
-                        await self._stale_job(job, "ComfyUI это задание не получил (скорее всего, он перезапускался). "
-                                                   "Отправьте генерацию ещё раз.")
-                elif job["state"] == "running" and silent > 900:
-                    _, hist = await self.comfy_json("GET", f"/history/{pid}")
-                    if (hist or {}).get(pid):
-                        try:
-                            await self.finish_job(job)
-                        except Exception:
-                            self.jobs.pop(pid, None)
-                            await self.broadcast({"type": "interrupted", "prompt_id": pid})
-                    else:
-                        await self._stale_job(job, "Связь с ComfyUI прервалась: задание потеряно. "
-                                                   "Отправьте генерацию ещё раз.")
+                continue
 
     async def jobs_poller(self):
         """Safety net: if the events of ComfyUI never reach the app (a stale connection), a finished job would hang in

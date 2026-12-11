@@ -1,7 +1,7 @@
 ﻿; Inno Setup script: ISCC.exe app\build\h3studio.iss  (after the PyInstaller build)
 #define AppName "Minimax H3 Workspace"
 #ifndef AppVersion
-#define AppVersion "2.7.3"
+#define AppVersion "2.7.4"
 #endif
 #define AppExe "MinimaxH3Workspace.exe"
 #ifndef AppDist

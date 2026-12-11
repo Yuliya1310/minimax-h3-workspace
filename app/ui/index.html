@@ -3379,7 +3379,6 @@ function previewPanel(el, st, opts) {
     const per = run.step >= 2 && run.step1T ? (run.stepT - run.step1T) / (run.step - 1) / 1000 : 0;
     const warnAt = sampling ? Math.max(90, per * 3) : run.stage === 'queued' ? 1e9 : 300;
     const firstStep = sampling && !per;   // until step 1 is done there are no events: models load, and on 16 GB the first step of a big size takes many minutes
-    const badAt = firstStep ? 1800 : sampling ? Math.max(240, per * 6) : run.stage === 'queued' ? 1e9 : 600;
     let lvl = 'ok', txt = 'Всё идёт, программа получает данные от ComfyUI';
     if (String(run.stage || '').startsWith('cloud') && !run.stopping) {   // a task on RunningHub: no steps and no events from ComfyUI, only «queued» / «running»
       txt = run.stage === 'cloud_queued' ? 'В очереди на RunningHub: ждёт свободную видеокарту' : 'Считается на видеокарте RunningHub. Шаги не передаются, обычно это несколько минут';
@@ -3388,10 +3387,9 @@ function previewPanel(el, st, opts) {
       lvl = s > 15 ? 'warn' : 'ok'; txt = `Останавливаем… ${s} с` + (s > 15 ? ' · ComfyUI не отвечает на отмену, программа перезапустит движок' : '');
     } else if (!ENGINE_ON) { lvl = 'bad'; txt = 'Обрыв связи: ComfyUI не отвечает или закрылся. Дождитесь возврата или перезапустите движок'; }
     else if (run.stage === 'queued') txt = 'В очереди: ждёт, пока освободится ComfyUI';
-    else if (idle > badAt) { lvl = 'bad'; txt = `Нет ответа уже ${fmtTime(idle)}. Похоже, зависло. Нажмите «Остановить генерацию» и запустите снова (можно с меньшим размером)`; }
     else if (idle > warnAt) { lvl = 'warn'; txt = firstStep
-      ? `Тишина ${fmtTime(idle)}. Грузятся модели и считаются первые шаги: на большом размере и на 16 ГБ видеопамяти один шаг может идти 10 минут и больше. Не останавливайте, пока плашка не покраснеет`
-      : `Тишина ${fmtTime(idle)}. ${sampling ? 'Шаг идёт долго, на слабой карте это бывает' : 'Возможно, грузится большая модель'}. Если станет красным, то зависло`; }
+      ? `Тишина ${fmtTime(idle)}. Грузятся модели и считаются первые шаги: на большом размере и на 16 ГБ видеопамяти один шаг может идти 10 минут и больше. Workspace продолжит ждать результат`
+      : `Тишина ${fmtTime(idle)}. ${sampling ? 'Шаг идёт долго, на слабой карте это бывает' : 'Возможно, грузится большая модель'}. Workspace продолжит ждать результат`; }
     else if (sampling && run.step) txt = `Всё идёт · последний шаг был ${fmtTime(idle)} назад`;
     pboxChip.className = 'pbox-chip ' + lvl; pbox.classList.toggle('warn', lvl === 'warn'); pbox.classList.toggle('bad', lvl === 'bad');
     $('.pbox-t', el).textContent = txt;
@@ -5636,14 +5634,13 @@ function jobView(j) {
   const idle = (now - (j.lastEv || now)) / 1000;
   const per = j.step >= 2 && j.step1T ? (j.stepT - j.step1T) / (j.step - 1) / 1000 : 0;
   const firstStep = samp && !per;   // the first step has no events before it ends (models load, a big size on 16 GB takes many minutes)
-  const warnAt = samp ? Math.max(90, per * 3) : 300, badAt = firstStep ? 1800 : samp ? Math.max(240, per * 6) : 600;
+  const warnAt = samp ? Math.max(90, per * 3) : 300;
   let lvl = 'ok', txt = 'Всё идёт, программа получает данные от ComfyUI';
   if (String(j.stage).startsWith('cloud')) txt = 'Считается в облаке';
   else if (!ENGINE_ON) { lvl = 'bad'; txt = 'Обрыв связи: ComfyUI не отвечает или закрылся'; }
-  else if (idle > badAt) { lvl = 'bad'; txt = `Нет ответа уже ${fmtTime(idle)}. Похоже, зависло: нажмите «Остановить» и запустите снова`; }
   else if (idle > warnAt) { lvl = 'warn'; txt = firstStep
-    ? `Тишина ${fmtTime(idle)}. Грузятся модели и считаются первые шаги, на большом размере один шаг может идти 10 минут и больше. Не останавливайте`
-    : `Тишина ${fmtTime(idle)}. ${samp ? 'Шаг идёт долго, на слабой карте так бывает' : 'Возможно, грузится большая модель'}. Если станет красным, то зависло`; }
+    ? `Тишина ${fmtTime(idle)}. Грузятся модели и считаются первые шаги, на большом размере один шаг может идти 10 минут и больше. Workspace продолжит ждать результат`
+    : `Тишина ${fmtTime(idle)}. ${samp ? 'Шаг идёт долго, на слабой карте так бывает' : 'Возможно, грузится большая модель'}. Workspace продолжит ждать результат`; }
   else if (samp && j.step) txt = `Всё идёт · последний шаг был ${fmtTime(idle)} назад`;
   return { p, lvl, label, txt };
 }
