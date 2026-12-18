@@ -41,7 +41,87 @@ def frames(seconds):
     return f + (5 - f % 17) % 17
 
 
-def video_graph(m, prompt, width, height, seconds, seed, first=None, last=None, extra_loras=(), fast=None):
+RIFE_CKPT = "rife49.pth"   # ComfyUI-Frame-Interpolation downloads it by itself on the first run
+RIFE_RAM_SHARE = 0.5       # the interpolated frames sit in RAM as float32: at most this share of the PC's memory
+
+
+def rife_plan(src_fps, target):
+    """(RIFE multiplier, keep every n-th frame, fps of the result) for "x2" (twice the frames) or "60" (60 fps), None if not reachable."""
+    src = float(src_fps or FPS)
+    if target == "x2":
+        return 2, 1, src * 2
+    if target == "60":
+        ways = [(mul, nth) for mul in range(2, 7) for nth in (1, 2, 3) if mul > nth and abs(src * mul / nth - 60) < 0.6]
+        if ways:
+            mul, nth = min(ways)
+            return mul, nth, 60.0
+    return None
+
+
+def rife_bytes(n_frames, width, height, mul):
+    """RAM the interpolation needs at its peak: the source frames plus all made frames, float32 RGB."""
+    return (n_frames * (mul + 1)) * width * height * 3 * 4
+
+
+def rife_nodes(g, images, src_fps, target, width=0, height=0, prefix="RF"):
+    """Adds the RIFE frame interpolation after `images`; returns (images link, fps of the result, new node ids)."""
+    mul, nth, out = rife_plan(src_fps, target)
+    g[prefix] = {"class_type": "RIFE VFI", "inputs": {
+        "ckpt_name": RIFE_CKPT, "frames": images, "clear_cache_after_n_frames": 10, "multiplier": mul,
+        "fast_mode": True, "ensemble": True, "scale_factor": 0.5 if max(width, height) > 2000 else 1.0}}  # 0.5: advised for 2K-4K frames
+    ids, ref = [prefix], [prefix, 0]
+    if nth > 1:   # e.g. 24 fps -> x5 = 120 fps -> every 2nd frame = 60 fps
+        g[prefix + "S"] = {"class_type": "VHS_SelectEveryNthImage", "inputs": {"images": ref, "select_every_nth": nth, "skip_first_images": 0}}
+        ids.append(prefix + "S")
+        ref = [prefix + "S", 0]
+    return ref, out, ids
+
+
+def rife_graph(video, src_fps, target, width=0, height=0):
+    """«Плавность»: a finished video gets in-between frames (RIFE), the same length and sound, more fps."""
+    g = {"1": {"class_type": "LoadVideo", "inputs": {"file": video}},
+         "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}}}
+    ref, out, ids = rife_nodes(g, ["2", 0], src_fps, target, width, height)
+    g["8"] = {"class_type": "CreateVideo", "inputs": {"images": ref, "audio": ["2", 1], "fps": float(out)}}
+    g["9"] = {"class_type": "SaveVideo", "inputs": {"video": ["8", 0], "filename_prefix": "H3Workspace/smooth", "format": "auto", "format.codec": "auto"}}
+    stages = {"1": "load", "2": "load", "8": "save", "9": "save"} | {i: "decode" for i in ids}
+    return g, stages, out
+
+
+def relay_nodes(g, m, images, seed, detail=0.7, prefix="U"):
+    """RelayVSR x2 after `images` inside another graph; returns (images link, new node ids)."""
+    g[prefix + "3"] = {"class_type": "UNETLoader", "inputs": {"unet_name": m["relayvsr_unet"], "weight_dtype": "default"}}
+    g[prefix + "4"] = {"class_type": "RelayVSRConditioning", "inputs": {"model": [prefix + "3", 0], "images": images}}
+    g[prefix + "5"] = {"class_type": "KSampler", "inputs": {
+        "seed": seed, "steps": 1, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "denoise": 1,
+        "model": [prefix + "3", 0], "positive": [prefix + "4", 0], "negative": [prefix + "4", 0], "latent_image": [prefix + "4", 1]}}
+    g[prefix + "6"] = {"class_type": "VAELoader", "inputs": {"vae_name": m["relayvsr_vae"]}}
+    g[prefix + "7"] = {"class_type": "VSRDecode", "inputs": {"vae": [prefix + "6", 0], "samples": [prefix + "5", 0], "images": images, "detail": detail}}
+    return [prefix + "7", 0], [prefix + c for c in "34567"]
+
+
+def post_video(g, stages, m, seed, smooth=None, upscale=None, width=0, height=0):
+    """«Плавность» and «×2» for any graph that ends in CreateVideo -> SaveVideo (Video studio scenes): RIFE first, then RelayVSR."""
+    for sv in [n for n in g.values() if n.get("class_type") == "SaveVideo"]:
+        cv = g.get(str((sv["inputs"].get("video") or [None])[0]))
+        if cv and cv.get("class_type") == "Video Slice":   # accelerated clips over 15 s are trimmed (in seconds) between the two
+            cv = g.get(str((cv["inputs"].get("video") or [None])[0]))
+        if not cv or cv.get("class_type") != "CreateVideo":
+            continue
+        ref = cv["inputs"]["images"]
+        if smooth:
+            ref, out, ids = rife_nodes(g, ref, FPS, smooth, width, height, prefix="PRF")
+            cv["inputs"]["fps"] = float(out)
+            stages.update({i: "decode" for i in ids})
+        if upscale is not None:
+            ref, ids = relay_nodes(g, m, ref, seed, upscale, prefix="PU")
+            stages.update({i: "decode" for i in ids})
+        cv["inputs"]["images"] = ref
+        break   # one finished video per graph
+    return g, stages
+
+
+def video_graph(m, prompt, width, height, seconds, seed, first=None, last=None, extra_loras=(), fast=None, smooth=None, upscale=None):
     """MINIMAXH3_FASTvideo_I2V: text / first frame / first + last frame."""
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {
@@ -102,7 +182,82 @@ def video_graph(m, prompt, width, height, seconds, seed, first=None, last=None, 
     stages = {n: "load" for n in ("1", "2", "3", "4", "5", "6", "7")}
     stages.update({n: "encode" for n in ("8", "20", "21", "22", "23")})
     stages.update({"13": "sample", "14": "decode", "15": "decode", "16": "save", "17": "save"})
+    if smooth:   # «Плавность»: in-between frames right after decoding, the sound is the same length
+        ref, out, ids = rife_nodes(g, ["14", 0], FPS, smooth, width, height)
+        g["16"]["inputs"].update(images=ref, fps=float(out))
+        stages.update({i: "decode" for i in ids})
+    if upscale is not None:   # «после генерации → RelayVSR x2»: the finished frames (after RIFE) are enlarged in the same task
+        ref, ids = relay_nodes(g, m, g["16"]["inputs"]["images"], seed, upscale)
+        g["16"]["inputs"]["images"] = ref
+        stages.update({i: "decode" for i in ids})   # "decode", not "sample": its 1 step must not reset the progress bar
     return g, stages
+
+
+# ---------- pi-H3 1.5 (Lakonik, ComfyUI-piFlow): MiniMax H3 FL2VA in 2 or 4 steps, frames predicted by the DWD head ----------
+PIH3_BASE = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+PIH3_ADAPTERS = {2: "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", 4: "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"}
+PIH3_NODES = ("Load LakonLab Adapter", "pi-Flow Scheduler", "DWD Decode")
+
+
+def pih3_graph(m, prompt, width, height, seconds, seed, first=None, last=None, steps=2, base=PIH3_BASE, adapter=None,
+               extra_loras=(), smooth=None, upscale=None):
+    """The official pi-H3-1_5-DWD workflow with dense attention (ComfyUI's built-in Sol-Attn visibly degrades pi-H3):
+    FL2VA base → own LoRAs → pi-H3 adapter → sigma shift 12/3 → pi-Flow schedule (max_raw_t 1.0, final step 0.5) → euler,
+    the video frames come from the DWD head (no VAE decode), the sound from the audio VAE."""
+    steps = 4 if steps == 4 else 2
+    g = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": base, "weight_dtype": "default"}},
+        "30": {"class_type": "Load LakonLab Adapter", "inputs": {
+            "model": ["1", 0], "adapter_name": adapter or PIH3_ADAPTERS[steps], "adapter_strength": 1.0}},
+        "2": {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": ["30", 0], "shift_video": 12, "shift_audio": 3}},
+        "3": {"class_type": "ModelAttentionBackend", "inputs": {"model": ["2", 0], "attention": "comfy kitchen attention"}},
+        "5": {"class_type": "CLIPLoader", "inputs": {"clip_name": m["text_encoder"], "type": "minimax", "device": "default"}},
+        "6": {"class_type": "VAELoader", "inputs": {"vae_name": m["video_vae"]}},
+        "7": {"class_type": "VAELoader", "inputs": {"vae_name": m["audio_vae"]}},
+        "8": {"class_type": "MiniMaxH3ImageToVideo", "inputs": {
+            "clip": ["5", 0], "vae": ["6", 0], "prompt": prompt,
+            "width": width, "height": height, "length": frames(seconds)}},
+        "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "10": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "11": {"class_type": "pi-Flow Scheduler", "inputs": {
+            "model": ["3", 0], "steps": steps, "min_raw_t": 0.0, "max_raw_t": 1.0, "final_step_size_scale": 0.5}},
+        "12": {"class_type": "BasicGuider", "inputs": {"model": ["3", 0], "conditioning": ["8", 0]}},
+        "13": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["9", 0], "guider": ["12", 0], "sampler": ["10", 0],
+            "sigmas": ["11", 0], "latent_image": ["8", 1]}},
+        "14": {"class_type": "DWD Decode", "inputs": {"samples": ["13", 0]}},
+        "15": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["13", 0], "vae": ["7", 0]}},
+        "16": {"class_type": "CreateVideo", "inputs": {
+            "images": ["14", 0], "audio": ["15", 0], "fps": float(FPS),
+            "bit_depth": "auto", "color_space": "sRGB", "codec": "none"}},
+        "17": {"class_type": "SaveVideo", "inputs": {
+            "video": ["16", 0], "filename_prefix": "H3Workspace/video",
+            "format": "auto", "format.codec": "auto"}},
+    }
+    for slot, (load_id, scale_id, image) in {
+            "first_frame": ("20", "21", first), "last_frame": ("22", "23", last)}.items():
+        if not image:
+            continue
+        g[load_id] = {"class_type": "LoadImage", "inputs": {"image": image}}
+        g[scale_id] = {"class_type": "ImageScale", "inputs": {
+            "image": [load_id, 0], "upscale_method": "lanczos", "width": width, "height": height, "crop": "center"}}
+        g["8"]["inputs"][slot] = [scale_id, 0]
+    if extra_loras:   # the user's own LoRAs go before the adapter, as in the official workflow
+        g["30"]["inputs"]["model"] = _lora_chain(g, ["1", 0], list(extra_loras))
+    stages = {n: "load" for n in ("1", "30", "2", "3", "5", "6", "7")}
+    stages.update({n: "encode" for n in ("8", "20", "21", "22", "23")})
+    stages.update({"13": "sample", "14": "decode", "15": "decode", "16": "save", "17": "save"})
+    if smooth:
+        ref, out, ids = rife_nodes(g, ["14", 0], FPS, smooth, width, height)
+        g["16"]["inputs"].update(images=ref, fps=float(out))
+        stages.update({i: "decode" for i in ids})
+    if upscale is not None:
+        ref, ids = relay_nodes(g, m, g["16"]["inputs"]["images"], seed, upscale)
+        g["16"]["inputs"]["images"] = ref
+        stages.update({i: "decode" for i in ids})
+    for k in list(g):   # LoRA chain nodes get a stage too
+        stages.setdefault(k, "load")
+    return g, {k: v for k, v in stages.items() if k in g}
 
 
 def _refs(g, cond_node, images, videos=(), audios=(), base=100, vsize=None):
@@ -1681,6 +1836,27 @@ def h3img_edit_graph(m, prompt, images, megapixels, seed, size=None, ref_mp=None
         "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "H3Workspace/h3img_edit", "images": ["8", 0]}},
     })
     stages.update({"5": "encode", "6": "encode", "7": "sample", "8": "decode", "9": "save"})
+    return g, stages
+
+
+def h3img_init_graph(m, prompt, image, megapixels, seed, likeness, size=None):
+    """MiniMax H3 Image from a picture dropped into the prompt (as SwarmUI does): the picture is <Picture 1> and sets the shape of the
+    result at `megapixels`; `likeness` 0..100: 0 = the picture is only a reference, higher = the result starts from the picture itself
+    (its latent, less noise), so it keeps the composition and only gains detail and resolution."""
+    g, stages = h3img_edit_graph(m, prompt, [image], megapixels, seed, size=size, ref_mp=min(megapixels, 4.0))
+    likeness = max(0, min(100, int(likeness or 0)))
+    if likeness:
+        src = "h3img-edit-size-aligned"
+        if size:   # an own size: the start picture is brought to exactly that size
+            g["h3img-init-fit"] = {"class_type": "ImageScale", "inputs": {"image": ["200", 0], "upscale_method": "lanczos",
+                                                                         "width": size[0], "height": size[1], "crop": "center"}}
+            stages["h3img-init-fit"] = "encode"
+            src = "h3img-init-fit"
+        g["h3img-init-latent"] = {"class_type": "VAEEncode", "inputs": {"pixels": [src, 0], "vae": ["3", 0]}}
+        stages["h3img-init-latent"] = "encode"
+        g["7"]["inputs"]["latent_image"] = ["h3img-init-latent", 0]
+        g["7"]["inputs"]["denoise"] = round(1 - likeness / 100 * 0.75, 3)
+    g["9"]["inputs"]["filename_prefix"] = "H3Workspace/h3img"
     return g, stages
 
 

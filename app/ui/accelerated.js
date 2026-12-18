@@ -6,7 +6,7 @@
     loras: { realism: { on: false, v: .65 } }, len: () => S.dur };
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(key) || '{}'); } catch {}
-  const fields = ['aspect', 'q', 'dur', 'steps', 'loop', 'seed', 'seedFixed', 'cw', 'ch', 'attention', 'manualSize', 'model', 'sampler', 'styles', 'picks'];
+  const fields = ['aspect', 'q', 'dur', 'steps', 'loop', 'seed', 'seedFixed', 'cw', 'ch', 'attention', 'manualSize', 'model', 'sampler', 'styles', 'picks', 'post'];
   for (const k of fields) if (saved[k] != null) S[k] = saved[k];
   if (saved.recipeVersion !== 2) Object.assign(S, {dur: 10, steps: 2, attention: 'dense', model: 'singularity', sampler: 'custom', styles: true, loop: false});
   if (!ASPECTS.some(x => x.id === S.aspect)) S.aspect = '16:9';
@@ -21,6 +21,10 @@
   let ready = false, report = null, checking = 0, busy = false, componentsManual = false;
   let cardRefs = null, agentBusy = false;
   S.picks = S.picks && typeof S.picks === 'object' ? S.picks : {};
+  // own build: «Плавность» / «×2 RelayVSR» / «До 4K» after generation, as on the other video pages
+  const fixPost = p => ({ smooth: ['x2', '60'].includes(p?.smooth) ? p.smooth : '', up: !!p?.up, k4: !!p?.k4,
+    det: p?.det != null && Number.isFinite(+p.det) ? Math.min(100, Math.max(0, +p.det)) : 70 });
+  S.post = fixPost(S.post);
   const query = () => ({ steps: S.steps, realism: S.loras.realism.on ? '1' : '0', model: S.model, sampler: S.sampler, styles: S.styles ? '1' : '0', picks: JSON.stringify(S.picks) });
   const isReference = () => S.model !== 'fl2va' && !S.model.toLowerCase().includes('fl2va');
   const persist = () => {
@@ -48,6 +52,8 @@
       } else if ($('#acFirst')._file) fd.append('first', $('#acFirst')._file);
       if (!isReference() && !S.loop && $('#acLast')._file) fd.append('last', $('#acLast')._file);
       if (!isReference() && S.loop && $('#acFirst')._file) fd.append('loop', '1');
+      if (S.post.smooth) fd.append('smooth', S.post.smooth);
+      if (S.post.up) { fd.append('upscale', 'relay'); fd.append('up_detail', String(S.post.det / 100)); if (S.post.k4) fd.append('to4k', '1'); }
       projectFields(fd, root._studioProject);
       return fd;
     } },
@@ -196,6 +202,31 @@
   duration.insertAdjacentHTML('beforebegin', '<div class="note warn" id="acLongDurationHint" style="margin:6px 0 8px"><strong aria-hidden="true">⚠</strong><span><strong>Свыше 15 секунд — экспериментальный режим.</strong> Используйте на свой риск: генерация может занять значительно больше времени или прерваться из-за нехватки видеопамяти. Качество и стабильность результата не гарантируются: возможны артефакты. Для более предсказуемого результата выбирайте до 15 секунд.</span></div>');
   duration.setAttribute('aria-describedby', 'acLongDurationHint');
   mountLoras($('#acLoras'), S, ['realism']);
+  const postRow = document.createElement('div'); postRow.className = 'row'; postRow.id = 'acPost';
+  postRow.innerHTML = '<div class="row-l">Плавность (fps)</div>'
+    + `<div class="seg ac-sm" style="grid-template-columns:1fr 1fr 1fr">${[['', '24 fps', 'как делает модель'], ['x2', '48 fps', 'RIFE ×2 · плавно'], ['60', '60 fps', 'RIFE · дольше']].map(([v, t, sm]) => `<button type="button" data-sm="${v}">${t}<small>${sm}</small></button>`).join('')}</div>`
+    + '<label class="cw-chk" style="margin-top:10px;cursor:pointer"><input type="checkbox" class="ac-up"> <span><b>Увеличить ×2 (RelayVSR)</b> — сразу в том же задании <small class="ac-upres" style="color:var(--muted)"></small></span></label>'
+    + '<label class="cw-chk ac-4kl" style="margin-top:8px;cursor:pointer"><input type="checkbox" class="ac-4k"> <span><b>и сразу до 4K</b> — 3840 по длинной стороне</span></label>'
+    + '<label class="ac-det" style="display:block;font-size:13px;margin-top:8px"><b>Детали: <span class="ac-detv"></span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" class="ac-detr" min="0" max="100" step="5" style="width:100%"></label>'
+    + '<div class="hint ac-posth" style="margin-top:6px"></div>';
+  $('#acAdvanced').before(postRow);
+  function paintPost() {
+    const p = S.post, [w, h] = S.cw && S.ch ? [r32(+S.cw), r32(+S.ch)] : resFor(S.aspect, S.q), k = p.smooth === '60' ? 2.5 : p.smooth ? 2 : 1;
+    const maxS = Math.floor(16 * 1376 * 768 / (w * h * k));   // the whole clip is enlarged in memory at once (the server has the same limit)
+    $$('.ac-sm button', postRow).forEach(b => b.classList.toggle('on', b.dataset.sm === p.smooth));
+    $('.ac-up', postRow).checked = p.up; $('.ac-4k', postRow).checked = p.k4;
+    $('.ac-4kl', postRow).hidden = $('.ac-det', postRow).hidden = !p.up;
+    $('.ac-detr', postRow).value = p.det; $('.ac-detv', postRow).textContent = p.det; $('.ac-detr', postRow).style.setProperty('--p', p.det + '%');
+    $('.ac-upres', postRow).textContent = `· ${w * 2}×${h * 2}`;
+    $('.ac-posth', postRow).innerHTML = (p.smooth ? 'Промежуточные кадры дорисует RIFE, скорость движения та же. ' : 'Модель делает 24 кадра в секунду. ')
+      + (!p.up ? '' : S.dur > maxS ? `<b style="color:var(--pink)">С ×2 при ${w}×${h}${k > 1 ? ' и ' + (k === 2 ? 48 : 60) + ' fps' : ''} ролик может быть до ${maxS} с.</b> Сократите длительность${k > 1 ? ' или выберите 24 fps' : ''}.` : `С ×2 ролик до ${maxS} с при этом размере.`);
+  }
+  postRow.addEventListener('click', e => { const b = e.target.closest('.ac-sm button'); if (b) { S.post.smooth = b.dataset.sm; paint(); } });
+  postRow.addEventListener('change', e => {
+    if (e.target.matches('.ac-up')) { S.post.up = e.target.checked; paint(); }
+    if (e.target.matches('.ac-4k')) { S.post.k4 = e.target.checked; paint(); }
+  });
+  postRow.addEventListener('input', e => { if (e.target.matches('.ac-detr')) { S.post.det = +e.target.value; paintPost(); persist(); } });
   function paint() {
     if (S.q === 'HD+' && !S.manualSize) {
       const aspect = ASPECTS.find(x => x.id === S.aspect);
@@ -238,7 +269,7 @@
     $('#acLast').classList.toggle('disabled', !$('#acFirst')._file || S.loop);
     $('#acLast .ph span').textContent = S.loop ? 'используется первый кадр' : $('#acFirst')._file ? 'необязательно' : 'сначала загрузите первый';
     $('#acCount').textContent = $('#acPrompt').value.length + ' символов';
-    persist(); preview();
+    paintPost(); persist(); preview();
     if (S.cw && S.ch) {
       $('#acPreview .s-res').textContent = `${S.cw}×${S.ch}`;
       $('#acPreview .frame').style.aspectRatio = `${S.cw}/${S.ch}`;
@@ -430,6 +461,7 @@
     try {
       const settings = snap.settings || {};
       for (const field of fields) if (settings[field] != null) S[field] = settings[field];
+      S.post = fixPost(S.post);
       S.steps = +S.steps === 4 ? 4 : 2; S.dur = Math.max(3, Math.min(MAX_DURATION, +S.dur || 10));
       if (!ASPECTS.some(a => a.id === S.aspect)) S.aspect = '16:9';
       if (!QUALITY_ALL.some(q => q.id === S.q)) S.q = 'HD+';

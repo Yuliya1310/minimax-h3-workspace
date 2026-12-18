@@ -394,8 +394,11 @@ async def generate(state, req):
             raise web.HTTPBadRequest(text='Для роликов дольше 15 секунд обновите ComfyUI: нужна встроенная нода Video Slice.')
         output_frames = round(seconds * wf.FPS)
     sampler_title = 'Kijai' if sampler == 'custom' else 'KSampler'
-    return await state.queue(g, stages, {"mode": "accelerated", "sub": f"pi-H3 1.5 · {steps} шага · {sampler_title}" + (" · реализм" if realism else ""),
+    meta = {"mode": "accelerated", "sub": f"pi-H3 1.5 · {steps} шага · {sampler_title}" + (" · реализм" if realism else ""),
         "prompt": actual_prompt, "aspect": aspect, "q": quality, "len": output_frames / wf.FPS,
         "res": f"{width}×{height}", "seed": seed, "accelerated": {"steps": steps, "model": report['names']['base'], 'sampler': sampler, 'styles': styles,
         "realism": realism, "strength": strength, 'reference_images': int(bool(first)) + len(extra_refs),
-        "attention": "sol" if sol is not None else "dense"}})
+        "attention": "sol" if sol is not None else "dense"}}
+    # own build: «Плавность» / «×2 RelayVSR» / «До 4K» in the same task, as on the other video pages
+    meta = await state.with_post(form, g, stages, seconds, width, height, seed, meta)
+    return await state.queue(g, stages, meta)

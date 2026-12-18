@@ -237,6 +237,11 @@ VIDEO_PRESETS = {
     "action": {"main": {"steps": 12, "split": 8, "sampler": "euler", "scheduler": "simple"}},
     "actionsc": {"main": {"steps": None, "sampler": None, "scheduler": "simple"}},
 }
+for _presets in VIDEO_PRESETS.values():   # own build: the flow shift of MiniMaxH3SigmaShift, as in SwarmUI (None = as the graph has it)
+    for _values in _presets.values():
+        if "sampler" in _values or "steps" in _values:
+            _values.update(shift=None, shift_audio=None)
+SHIFT_KEYS = ("shift", "shift_audio")
 
 
 def video_settings_spec(mode):
@@ -365,9 +370,54 @@ class App:
                         node["inputs"]["step"] = split
                     elif node["class_type"] == "SelfLiftH3Sampler":
                         node["inputs"]["transition_step"] = split
+        shifts = {k: sampling.pop(k) for k in SHIFT_KEYS if k in sampling}
+        if shifts:
+            for node in graph.values():
+                if node.get("class_type") == "MiniMaxH3SigmaShift":
+                    if "shift" in shifts:
+                        node["inputs"]["shift_video"] = shifts["shift"]
+                    if "shift_audio" in shifts:
+                        node["inputs"]["shift_audio"] = shifts["shift_audio"]
         if sampling:
             wf.tune_sampling(graph, **sampling)
         return meta
+
+    def store_video_settings(self, mode, latest):
+        if mode == "long":
+            self.config.update(studio_settings=latest)
+        else:
+            workspaces = dict(self.config.get("video_workspaces") or {})
+            workspaces[mode] = latest
+            self.config.update(video_workspaces=workspaces)
+
+    async def h_own_presets(self, req):
+        """Own build: named presets of a video mode's «Настройки графа» (models, LoRA strengths, steps, sampler, shift…), as in SwarmUI."""
+        mode = req.query.get("mode", "")
+        if mode not in VIDEO_MODES:
+            raise web.HTTPBadRequest(text="Неизвестный видеораздел.")
+        everything = dict(self.config.get("own_presets") or {})
+        presets = dict(everything.get(mode) or {})
+        if req.method == "POST":
+            body = await req.json()
+            action, name = body.get("action"), str(body.get("name") or "").strip()[:60]
+            if not name:
+                raise web.HTTPBadRequest(text="Введите название пресета.")
+            if action == "save":
+                current = self.video_settings(mode)
+                presets[name] = {"models": dict(current.get("models") or {}), "tuning": dict(current.get("tuning") or {})}
+            elif action == "apply":
+                if name not in presets:
+                    raise web.HTTPNotFound(text="Такого пресета нет.")
+                latest = dict(self.video_settings(mode))
+                latest.update(models=dict(presets[name].get("models") or {}), tuning=dict(presets[name].get("tuning") or {}))
+                self.store_video_settings(mode, latest)
+            elif action == "delete":
+                presets.pop(name, None)
+            else:
+                raise web.HTTPBadRequest(text="Неизвестное действие.")
+            everything[mode] = presets
+            self.config.update(own_presets=everything)
+        return web.json_response({"names": sorted(presets, key=str.casefold)})
 
     def studio_project_folder(self, project):
         project_id = project["id"]
@@ -554,6 +604,8 @@ class App:
                 self.watch_task = asyncio.create_task(self.watch_start())
         self.ws_task = asyncio.create_task(self.comfy_ws_loop())
         self.watchdog_task = asyncio.create_task(self.jobs_watchdog())
+        if self.config.get("lib_folders"):   # new files in the user's folders show up in the Library at each start
+            asyncio.create_task(self.scan_lib_folders())
         self.poller_task = asyncio.create_task(self.jobs_poller())
 
     def missing_node_packs(self):
@@ -1001,6 +1053,15 @@ class App:
                 t = str((job.get("titles") or {}).get(node_of.get(id(f)), ""))
                 return (0 if t.startswith("Лист") else 1, t)
             picked.sort(key=order)
+        if videos:   # вшить промт в метаданные видео до копирования в Библиотеку, чтобы тег уехал вместе с файлом
+            try:
+                await self.embed_prompt_metadata(picked, job.get("meta"))
+            except Exception as e:
+                self.note_error(f"Вшивание промта в видео не удалось: {e}")
+        try:   # полная запись в лог промтов: теперь известно и имя готового файла
+            await self._log_prompts(job.get("graph"), job.get("meta"), [f.get("filename") for f in picked])
+        except Exception as e:
+            self.note_error(f"Лог промтов (финал) не записался: {e}")
         secs = round(max(0.0, asyncio.get_event_loop().time() - (job.get("t_exec") or job["t0"])), 1) if job.get("t_exec") or job.get("t0") else None
         items = []
         for f in picked:
@@ -1020,6 +1081,8 @@ class App:
                 item["res"] = f'{meta["width"]}×{meta["height"]}'
             if videos:
                 self.name_studio_output(item)
+                if item.pop("to4k", None):   # «До 4K»: RelayVSR's result scaled to 3840 by ffmpeg (frame by frame, little memory)
+                    item = await self.make_4k(item, pid)
             self.remember_item_output(item)
             self.library.add(item)
             await self.archive_item(item)
@@ -1093,6 +1156,8 @@ class App:
 
     async def archive_item(self, item):
         """Copy the finished file of a library item into the program's own results folder."""
+        if item.get("imported"):   # a file from the user's own folder (Библиотека → Папки) is never copied
+            return False
         project = item.get("studio_project")
         chosen = self.project_results_path(project["id"]) if project else None
         existing = self.file_path(item) if project and not chosen else None
@@ -1542,7 +1607,7 @@ class App:
         info = await updater.check(self.session)
         self.update_info = info if info.get("available") else None
         return web.json_response({**{k: v for k, v in info.items() if k not in ("asset", "sha256")},
-                                  "can_update": updater.can_update()})
+                                  "can_update": updater.can_update(), "own_build": updater.OWN_BUILD})
 
     async def h_update_progress(self, _req):
         return web.json_response(getattr(self, "update_prog", None) or {"done": 0, "total": 0})
@@ -2781,6 +2846,143 @@ class App:
             except Exception:
                 continue
 
+    @staticmethod
+    def _prompt_slug(text, limit=40):
+        """Кусок промта, пригодный как имя файла/папки на Windows (кириллица сохраняется)."""
+        s = re.sub(r"\s+", " ", str(text or "")).strip()[:limit].strip()
+        s = re.sub(r'[\\/:*?"<>|]+', "", s)        # запрещённые в именах Windows
+        s = s.replace(" ", "-")
+        return re.sub(r"-{2,}", "-", s).strip("-. ")
+
+    def organize_output_prefix(self, graph, meta):
+        """Фича: раскладывает сырые выходные файлы ComfyUI по папкам с датой и вставляет
+        кусок промта в имя (чтобы не рыться в куче video_00001.mp4). Длинное видео
+        (сцены по state-файлам) и студийные проекты не трогаем — у них своя раскладка."""
+        if not self.config.get("organize_outputs", True):
+            return
+        m = meta or {}
+        if m.get("mode") == "long" or m.get("studio_project") or IMAGE_PROJECT.get():
+            return
+        date = time.strftime("%Y-%m-%d")
+        slug = self._prompt_slug(m.get("prompt") or "")
+        for node in (graph or {}).values():
+            if node.get("class_type") not in ("SaveVideo", "SaveImage"):
+                continue
+            pref = str((node.get("inputs") or {}).get("filename_prefix", ""))
+            if not pref.startswith("H3Workspace/") or any(x in pref for x in ("long", "state", "Проекты")):
+                continue
+            base = pref.split("/")[-1]
+            name = f"{base}_{slug}" if slug else base
+            node["inputs"]["filename_prefix"] = f"H3Workspace/{base}/{date}/{name}"
+
+    async def embed_prompt_metadata(self, picked, meta):
+        """Вшивает промт в метаданные готового видео (поля comment/description) через
+        ffmpeg -c copy — без перекодирования (доли секунды), на время генерации не влияет.
+        Промт потом едет вместе с файлом: VLC → Media Information, или ffprobe -show_entries format_tags.
+        Отключается config embed_prompt_meta=false."""
+        if not self.config.get("embed_prompt_meta", True):
+            return
+        prompt = (meta or {}).get("prompt")
+        if not prompt or not self.output_dir:
+            return
+        ff = self.ffmpeg()
+        if not ff:
+            return
+        for f in picked or []:
+            try:
+                if f.get("type", "output") != "output":
+                    continue
+                name = f.get("filename", "")
+                if not name.lower().endswith((".mp4", ".mkv", ".mov", ".webm")):
+                    continue
+                src = self.output_dir / f.get("subfolder", "") / name
+                if not src.is_file():
+                    continue
+                tmp = src.with_name(src.name + ".meta.tmp" + src.suffix)
+                args = ["-hide_banner", "-v", "error", "-nostdin", "-y", "-i", str(src),
+                        "-map", "0", "-c", "copy", "-movflags", "+use_metadata_tags",
+                        "-metadata", f"comment={prompt}", "-metadata", f"description={prompt}", str(tmp)]
+                proc = await asyncio.create_subprocess_exec(
+                    ff, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                _, err = await proc.communicate()
+                if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    os.replace(tmp, src)
+                else:
+                    Path(tmp).unlink(missing_ok=True)
+                    self.note_error(f"Вшивание промта в видео: ffmpeg rc={proc.returncode} {err.decode('utf-8','ignore')[-200:]}")
+            except Exception as e:
+                self.note_error(f"Вшивание промта в видео не удалось: {e}")
+
+    async def _log_prompts(self, graph, meta, outfiles=None):
+        """Дописывает запись о каждой генерации в один общий файл + шлёт видимое уведомление
+        (куда записал / почему нет). Пишется по завершении: время, режим, настройки (seed,
+        шаги, ref_size, разрешение, длительность), сам промт и имя готового файла.
+        Файл: <output ComfyUI>/H3Workspace/prompts.txt."""
+        try:
+            prompts = []
+            mp = (meta or {}).get("prompt")
+            if isinstance(mp, str) and mp.strip():
+                prompts.append(mp.strip())
+            for node in (graph or {}).values():
+                v = node.get("inputs", {}).get("prompt")
+                if isinstance(v, str) and v.strip() and v.strip() not in prompts:
+                    prompts.append(v.strip())
+            if not prompts:
+                for node in (graph or {}).values():
+                    if str(node.get("class_type", "")).startswith("CLIPTextEncode"):
+                        v = node.get("inputs", {}).get("text")
+                        if isinstance(v, str) and v.strip() and v.strip() not in prompts:
+                            prompts.append(v.strip())
+            if not prompts:
+                await self.broadcast({"type": "notice", "text": "Лог промтов: генерация без текстового промта — записывать нечего."})
+                return
+            out = self.output_dir
+            if not out:
+                try:
+                    cr = self.comfy_root()
+                    out = (cr / "ComfyUI" / "output") if cr else None
+                except Exception:
+                    out = None
+            base = (Path(out) / "H3Workspace") if out else (DATA_DIR / "H3Workspace")
+            base.mkdir(parents=True, exist_ok=True)
+            path = base / "prompts.txt"
+            ts   = time.strftime("%Y-%m-%d %H:%M:%S")
+            m    = meta or {}
+            def _g(key):   # значение из meta, иначе первое попавшееся из графа
+                v = m.get(key)
+                if v in (None, ""):
+                    for node in (graph or {}).values():
+                        nv = (node.get("inputs") or {}).get(key)
+                        if nv not in (None, ""):
+                            return nv
+                return v
+            res = m.get("res") or (f'{m["width"]}×{m["height"]}' if m.get("width") and m.get("height") else "")
+            dur = m.get("len") or m.get("seconds") or m.get("duration") or ""
+            bits = [ts]
+            for label, val in (("", str(m.get("mode", "") or "")),
+                               ("seed ", _g("seed")),
+                               ("", f'{_g("steps")} шаг.' if _g("steps") else ""),
+                               ("ref_size ", _g("ref_size")),
+                               ("", res),
+                               ("", f"{dur}с" if dur else "")):
+                if val not in (None, ""):
+                    bits.append(f"{label}{val}")
+            head = " · ".join(str(b) for b in bits)
+            outs = ", ".join(str(x) for x in (outfiles or []) if x)
+            with open(path, "a", encoding="utf-8") as f:
+                for pr in prompts:
+                    f.write(f"{head}\n{pr}\n")
+                    if outs:
+                        f.write(f"→ {outs}\n")
+                    f.write("\n")
+            await self.broadcast({"type": "notice", "text": f"Промт записан → {path}"})
+        except Exception as e:
+            try:
+                await self.broadcast({"type": "notice", "text": f"Лог промтов: ошибка записи — {e}"})
+            except Exception:
+                pass
+            self.note_error(f"Лог промтов не записался: {e}")
+
     async def queue(self, graph, stages, meta, last_output=False, titles=None, *, studio_tune=None, studio_lora=None):
         scenes = stages.pop("__scenes__", None)   # which sampler is which scene (long video), for the progress text
         if project := IMAGE_PROJECT.get():
@@ -2842,6 +3044,10 @@ class App:
                 pass
         if getattr(self, "comfy_restarting", False):
             raise web.HTTPServiceUnavailable(text="ComfyUI перезапускается. Повторите запуск после подключения.")
+        try:
+            self.organize_output_prefix(graph, meta)   # папки с датой + кусок промта в имя файла
+        except Exception as e:
+            self.note_error(f"Авторазбор имён файлов не применился: {e}")
         status, res = await self.comfy_json("POST", "/prompt", json={
             "prompt": graph, "client_id": CLIENT_ID,
             "extra_data": {"preview_method": "auto"}})
@@ -3017,6 +3223,230 @@ class App:
         raise web.HTTPBadRequest(text="Для быстрого увеличения нужен ComfyUI версии 0.45.0 или новее: в вашем нет нужной функции. " + how
                                       + " Обычное («Качественнее — SeedVR2») работает и на старой версии.")
 
+    async def rife_status(self):
+        """{'rife': has «RIFE VFI», 'vhs': has VHS_SelectEveryNthImage (needed for 60 fps)}; None when ComfyUI does not answer."""
+        out = {}
+        try:
+            for key, node in (("rife", "RIFE%20VFI"), ("vhs", "VHS_SelectEveryNthImage")):
+                _, oi = await self.comfy_json("GET", "/object_info/" + node, timeout=aiohttp.ClientTimeout(total=15))
+                out[key] = bool(oi)
+        except Exception:
+            return None
+        return out
+
+    @staticmethod
+    def pih3_loras(loras):
+        """The user's own LoRAs for pi-H3, without other accelerators (turbo / SLA / lightx2v / step LoRAs) and without pi-H3
+        adapters added as an ordinary LoRA: pi-H3 is its own few-step distillation, stacking another one breaks the picture."""
+        bad = ("pi_h3", "turbo", "_sla", "lightx2v", "lightning", "step")
+        return [l for l in loras if not any(w in str(l[0]).lower().replace("\\", "/").split("/")[-1] for w in bad)]
+
+    async def h_pih3_check(self, req):
+        try:
+            await self.pih3_setup(4 if req.query.get("steps") == "4" else 2)
+        except web.HTTPBadRequest as e:
+            return web.json_response({"ok": False, "error": e.text})
+        return web.json_response({"ok": True})
+
+    async def pih3_setup(self, steps):
+        """pi-H3 1.5 needs the ComfyUI-piFlow nodes, the MiniMax H3 FL2VA base model and the DWD adapter of the chosen step count:
+        returns (base, adapter) as ComfyUI names them, or explains what is missing."""
+        opts = {}
+        try:
+            for node in wf.PIH3_NODES + ("UNETLoader",):
+                _, oi = await self.comfy_json("GET", "/object_info/" + node.replace(" ", "%20"),
+                                              timeout=aiohttp.ClientTimeout(total=15))
+                opts[node] = (oi or {}).get(node)
+        except Exception:
+            raise web.HTTPBadRequest(text="ComfyUI не отвечает: запустите его и попробуйте ещё раз.")
+        if not all(opts.get(n) for n in wf.PIH3_NODES):
+            raise web.HTTPBadRequest(text="Для ускорения pi-H3 нужен узел ComfyUI-piFlow. Установите его через ComfyUI-Manager "
+                                          "(поиск: piFlow) или командой git clone https://github.com/Lakonik/ComfyUI-piFlow в папке "
+                                          "custom_nodes вашего ComfyUI, затем перезапустите ComfyUI.")
+
+        def names(node, field):
+            try:
+                v = opts[node]["input"]["required"][field][0]
+                return [str(x) for x in v] if isinstance(v, list) else []
+            except (KeyError, TypeError, IndexError):
+                return []
+
+        def pick(found, wanted, must):
+            low = {n.replace("\\", "/").split("/")[-1].lower(): n for n in found}
+            if wanted.lower() in low:
+                return low[wanted.lower()]
+            return next((n for b, n in low.items() if all(w in b for w in must)), None)
+
+        base = pick(names("UNETLoader", "unet_name"), wf.PIH3_BASE, ("fl2va", "pruned"))
+        adapter = pick(names("Load LakonLab Adapter", "adapter_name"), wf.PIH3_ADAPTERS[steps], ("pi_h3_1_5", f"{steps}step", "dwd"))
+        miss = []
+        if not base:
+            miss.append(f"базовая модель {wf.PIH3_BASE} (большой файл, десятки ГБ) — в папку models/diffusion_models, "
+                        "скачать: huggingface.co/Comfy-Org/MiniMax-H3, папка diffusion_models")
+        if not adapter:
+            miss.append(f"адаптер {wf.PIH3_ADAPTERS[steps]} — в папку models/loras, скачать: huggingface.co/Lakonik/pi-H3")
+        if miss:
+            raise web.HTTPBadRequest(text="Для ускорения pi-H3 не хватает файлов: " + "; ".join(miss)
+                                          + ". После загрузки перезапустите ComfyUI или нажмите «Обновить список».")
+        return base, adapter
+
+    async def need_rife_node(self, target):
+        """«Плавность» uses the custom node pack ComfyUI-Frame-Interpolation (RIFE): explain how to install it instead of a node error."""
+        st = await self.rife_status()
+        if st is None:
+            return   # ComfyUI does not answer: the usual error will tell
+        if not st["rife"]:
+            raise web.HTTPBadRequest(text="Для «Плавности» нужен узел ComfyUI-Frame-Interpolation (RIFE). Установите его через ComfyUI-Manager "
+                                          "(поиск: Frame Interpolation) или командой git clone https://github.com/Fannovel16/ComfyUI-Frame-Interpolation "
+                                          "в папке custom_nodes вашего ComfyUI, затем запустите там install.py его Python'ом и перезапустите ComfyUI. "
+                                          "Модель RIFE (около 20 МБ) скачается сама при первом запуске.")
+        if target == "60" and not st["vhs"]:
+            raise web.HTTPBadRequest(text="Для 60 fps нужен ещё узел ComfyUI-VideoHelperSuite. Выберите 48 fps или установите VideoHelperSuite через ComfyUI-Manager.")
+
+    async def post_options(self, form, n_frames, width, height):
+        """«Плавность» / «×2 RelayVSR» asked by a page for a generated clip: checks nodes, models and memory; (smooth, upscale detail, out fps)."""
+        if self.rh():   # cloud generation: RunningHub has no RIFE / RelayVSR of the user's ComfyUI
+            return None, None, None
+        smooth = form.get("smooth") if form.get("smooth") in ("x2", "60") else None
+        upscale = None
+        if smooth:
+            await self.need_rife_node(smooth)
+            await self.need_rife_ram(n_frames, width, height, wf.FPS, smooth)
+        out_fps = wf.rife_plan(wf.FPS, smooth)[2] if smooth else float(wf.FPS)
+        if form.get("upscale") == "relay":
+            await self.need_models("relayvsr")
+            await self.need_relay_node()
+            secs = n_frames / wf.FPS
+            if width * height * secs * out_fps / wf.FPS > wf.RELAY_PIXEL_SECONDS:   # the whole clip is enlarged in memory at once
+                ok = wf.RELAY_PIXEL_SECONDS / (width * height * out_fps / wf.FPS)
+                raise web.HTTPBadRequest(text=f"Увеличение ×2 в том же задании: сцена слишком длинная. При {width}×{height}"
+                                              + (f" и {out_fps:g} fps" if smooth else "") + f" можно до {int(ok)} с (а здесь {secs:.0f} с). "
+                                              + "Сделайте сцену короче" + (", выберите 24 fps" if smooth else "") + " или увеличьте готовый ролик потом.")
+            try:
+                upscale = min(1.0, max(0.0, float(form.get("up_detail", 0.7))))
+            except ValueError:
+                upscale = 0.7
+        return smooth, upscale, (out_fps if smooth else None)
+
+    async def with_post(self, form, graph, stages, seconds, width, height, seed, meta):
+        """Adds «Плавность» / «×2» (if the page asked) to a finished-video graph and notes it in the Library entry."""
+        if self.rh() or not (form.get("smooth") or form.get("upscale")):
+            return meta
+        smooth, up, out_fps = await self.post_options(form, wf.frames(seconds), width, height)
+        wf.post_video(graph, stages, self.model_names, seed, smooth, up, width, height)
+        meta["sub"] = meta.get("sub", "") + self.post_sub(out_fps, up)
+        if out_fps:
+            meta["fps"] = out_fps
+        if up is not None and form.get("to4k") == "1":
+            meta["to4k"] = True
+        return meta
+
+    @staticmethod
+    def size_4k(w, h):
+        """3840 on the long side, the same shape, even numbers (what video encoders need)."""
+        if w <= 0 or h <= 0:
+            return 0, 0
+        if w >= h:
+            return 3840, max(2, round(3840 * h / w / 2) * 2)
+        return max(2, round(3840 * w / h / 2) * 2), 3840
+
+    async def make_4k(self, item, pid):
+        """The finished video scaled to 4K with ffmpeg (lanczos). On any trouble the 2x video itself stays in the Library."""
+        import tempfile
+        ff = self.ffmpeg()
+        if not ff:
+            await self.broadcast({"type": "ffprog", "prompt_id": pid, "pct": 100, "text": "ffmpeg не найден: осталось видео ×2"})
+            return item
+        tmp = None
+        try:
+            src = self.file_path(item)
+            if not src or not src.exists():
+                tmp = Path(tempfile.mkdtemp(prefix="h3_4k_"))
+                src = tmp / f"src.{item.get('ext') or 'mp4'}"
+                src.write_bytes(await self.item_bytes(item))
+            size = vmix.probe(ff, str(src))
+            if not size:
+                return item
+            W, H = self.size_4k(size[0], size[1])
+            if max(size[0], size[1]) >= 3840:
+                return item
+            d = self.results_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            dest = d / f"{datetime.now().strftime('%Y%m%d')}_{item['id']}_4k.mp4"
+            enc = vmix.encoder(ff)
+            args = ["-hide_banner", "-v", "error", "-nostdin", "-y", "-i", str(src), "-vf", f"scale={W}:{H}:flags=lanczos",
+                    "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0"]  # перенести метаданные (вшитый промт) в апскейл
+            args += (["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v", "0"] if enc == "h264_nvenc"
+                     else ["-c:v", "libx264", "-preset", "medium", "-crf", "16"])
+            args += ["-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(dest)]
+            total = float(item.get("len") or 0) or 5.0
+            box = {}
+
+            async def prog(x):
+                await self.broadcast({"type": "ffprog", "prompt_id": pid, "pct": round(x * 100), "text": f"Масштабируем до 4K: {round(x * 100)}%"})
+            await self.broadcast({"type": "ffprog", "prompt_id": pid, "pct": 0, "text": "Масштабируем до 4K…"})
+            rc, tail = await vmix.run(ff, args, total, prog, box)
+            if rc != 0 or not dest.exists():
+                dest.unlink(missing_ok=True)
+                self.note_error(f"4K ffmpeg: {tail}")
+                return item
+            out = dict(item, file={"type": "local", "path": str(dest), "filename": dest.name}, ext="mp4", res=f"{W}×{H}")
+            out["sub"] = re.sub(r"\s*·\s*×2 RelayVSR", "", str(out.get("sub", ""))) + " · 4K"
+            return out
+        except Exception as e:
+            self.note_error(f"4K: {e}")
+            return item
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    @staticmethod
+    def post_sub(out_fps, upscale):
+        return (f" · {out_fps:g} fps" if out_fps else "") + (" · ×2 RelayVSR" if upscale is not None else "")
+
+    async def h_rife_check(self, req):
+        st = await self.rife_status()
+        return web.json_response(st or {"rife": False, "vhs": False, "offline": True})
+
+    async def need_rife_ram(self, n_frames, width, height, src_fps, target):
+        """The made frames are kept in RAM as a whole: refuse in plain words before ComfyUI runs out of memory."""
+        plan = wf.rife_plan(src_fps, target)
+        if not plan:
+            raise web.HTTPBadRequest(text=f"Из {src_fps:g} fps ровно 60 fps не получить. Выберите «×2» ({src_fps * 2:g} fps).")
+        try:
+            total = float(((await self.system_stats()).get("system") or {}).get("ram_total") or 0)
+        except Exception:
+            total = 0.0
+        need = wf.rife_bytes(n_frames, width, height, plan[0])
+        if total and n_frames and need > total * wf.RIFE_RAM_SHARE:
+            raise web.HTTPBadRequest(text=f"Для «Плавности» этому видео нужно около {need / 1024 ** 3:.0f} ГБ оперативной памяти, а у компьютера "
+                                          f"{total / 1024 ** 3:.0f} ГБ. " + ("Выберите 48 fps вместо 60 или " if target == "60" else "")
+                                          + "возьмите видео короче или меньшего размера (сначала «Плавность», потом увеличение).")
+        return plan
+
+    @staticmethod
+    def probe_video(content, suffix):
+        """(fps, frames, width, height) of a video given as bytes; zeros when it cannot be read."""
+        import tempfile
+        import cv2
+        fd, tmp = tempfile.mkstemp(suffix=suffix or ".mp4")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            cap = cv2.VideoCapture(tmp)
+            try:
+                return (float(cap.get(cv2.CAP_PROP_FPS) or 0), int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0),
+                        int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
+            finally:
+                cap.release()
+        except Exception:
+            return 0.0, 0, 0, 0
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
     async def h_upscale(self, req):
         """Improve the quality of a finished video or picture from the library (SeedVR2), the sound stays."""
         peek = await req.json()
@@ -3025,6 +3455,8 @@ class App:
         dlss = peek.get("engine") == "dlss"
         if dlss:
             await self.need_dlss_node((self.library.get(peek.get("id", "")) or {}).get("kind") == "image")
+        elif peek.get("engine") == "rife":
+            await self.need_rife_node(str(peek.get("scale")))
         else:
             await self.need_models("relayvsr" if relay else "upscale")
         if relay:
@@ -3138,6 +3570,8 @@ class App:
         soft = form.get("method") == "soft2k"
         if form.get("engine") == "dlss":
             await self.need_dlss_node(pic)
+        elif form.get("engine") == "rife":
+            await self.need_rife_node(form.get("scale", ""))
         else:
             await self.need_models("relayvsr" if relay else "upscale")
         if relay:
@@ -3153,12 +3587,14 @@ class App:
     async def _upscale_core(self, body, item, content, suffix, relay, soft):
         pic = item.get("kind") == "image"
         dlss = body.get("engine") == "dlss"
+        if body.get("engine") == "rife":
+            return await self._smooth_core(body, item, content, suffix)
         if relay:
             if pic:
                 raise web.HTTPBadRequest(text="Быстрое увеличение работает только для видео. Для изображения выберите SeedVR2.")
             try:
                 w0, h0 = (int(x) for x in str(item.get("res", "")).split("×"))
-                secs = float(item.get("len") or 0)
+                secs = float(item.get("len") or 0) * float(item.get("fps") or wf.FPS) / wf.FPS   # a smoothed (48/60 fps) clip has more frames
             except ValueError:
                 w0 = h0 = 0; secs = 0.0
             if w0 and secs and w0 * h0 * secs > wf.RELAY_PIXEL_SECONDS:   # decoded in memory as a whole: longer clips do not fit
@@ -3222,7 +3658,39 @@ class App:
         return await self.queue(graph, stages, {
             "mode": "upscale", "sub": "Быстрое увеличение ×2 (RelayVSR)" if relay else f"Увеличение ×{body.get('scale', '1.5')}", "prompt": item.get("prompt", "") or "Увеличение",
             "aspect": item.get("aspect", ""), "q": item.get("q", ""), "len": item.get("len", 0.0), "res": res, "seed": seed,
-            "src": item.get("id", ""), "src_file": src_file})
+            "src": item.get("id", ""), "src_file": src_file, **({"fps": item["fps"]} if item.get("fps") else {}),
+            **({"to4k": True} if relay and str(body.get("to4k")) in ("1", "true", "True") else {})})
+
+    async def _smooth_core(self, body, item, content, suffix):
+        """«Плавность»: RIFE in-between frames for a finished video (x2 or up to 60 fps), length and sound stay."""
+        if item.get("kind") == "image":
+            raise web.HTTPBadRequest(text="«Плавность» работает только для видео.")
+        target = "60" if str(body.get("scale")) == "60" else "x2"
+        fps, n, w, h = await asyncio.to_thread(self.probe_video, content, suffix)
+        if not w:
+            try:
+                w, h = (int(x) for x in str(item.get("res", "")).split("×"))
+            except ValueError:
+                w = h = 0
+        fps = fps if 5 <= fps <= 121 else float(item.get("fps") or wf.FPS)
+        if fps >= 59:
+            raise web.HTTPBadRequest(text=f"У этого видео уже {fps:g} fps: делать его плавнее не нужно.")
+        n = n or round(float(item.get("len") or 0) * fps)
+        await self.need_rife_ram(n, w, h, fps, target)
+        data = aiohttp.FormData()
+        data.add_field("image", content, filename=f"h3s_{uuid.uuid4().hex[:8]}{suffix or '.mp4'}", content_type="video/mp4")
+        data.add_field("subfolder", "h3studio")
+        data.add_field("type", "input")
+        status, res = await self.comfy_json("POST", "/upload/image", data=data)
+        if status != 200:
+            raise web.HTTPBadGateway(text="Не удалось передать файл в ComfyUI")
+        video = f'{res["subfolder"]}/{res["name"]}' if res.get("subfolder") else res["name"]
+        graph, stages, out = wf.rife_graph(video, fps, target, w, h)
+        return await self.queue(graph, stages, {
+            "mode": "upscale", "sub": f"Плавность: {out:g} fps (RIFE)", "prompt": item.get("prompt", "") or "Плавность",
+            "aspect": item.get("aspect", ""), "q": item.get("q", ""), "len": item.get("len", 0.0), "res": item.get("res", "") or (f"{w}×{h}" if w else ""),
+            "seed": 0, "fps": out, "src": item.get("id", ""),
+            "src_file": {"filename": res["name"], "subfolder": res.get("subfolder", ""), "type": "input"}})
 
     async def h_generate_krea(self, req):
         form, image, seed = await self.read_image_form(req)
@@ -3257,6 +3725,14 @@ class App:
             await self.need_models("h3img")
             mp = wf.H3IMG_MP.get(form.get("mp", "4"), 4.0)
             width, height = round_size(form, high=8192, max_px=H3IMG_MAX_PX) or wf.h3img_size(aspect, mp)   # the own size is not cut to 2 MP here
+            if image and form.get("likeness", "").isdigit() and not form["_extra"]:   # own build: a picture dropped into the prompt, «Сходство»
+                own = round_size(form, high=8192, max_px=H3IMG_MAX_PX)
+                like = int(form["likeness"])
+                graph, stages = wf.h3img_init_graph(self.model_names, conditioned, image, mp, seed, like, size=own)
+                graph = self.with_loras(graph, "h3img")
+                return await self.queue(graph, stages, {
+                    "mode": "krea", "sub": f"Изображение по картинке (MiniMax H3 Image · сходство {like})", "prompt": prompt, "aspect": "",
+                    "q": f"{mp:g} МП", "len": 0.0, "res": f"{own[0]}×{own[1]}" if own else f"около {mp:g} МП", "seed": seed, **lab})
             if refs:
                 graph, stages = wf.h3img_edit_graph(self.model_names, conditioned, refs, mp, seed, (width, height), min(mp, 4.0))
             else:
@@ -3611,19 +4087,58 @@ class App:
             last = first
 
         fast = None
-        if form.get("accel") == "sla":
+        pih3 = None
+        if form.get("accel") in ("pih3", "pih3_4"):   # pi-H3 1.5: 2 or 4 steps on the FL2VA base model (local ComfyUI only)
+            if self.rh():
+                raise web.HTTPBadRequest(text="Ускорение pi-H3 работает только с вашим ComfyUI, не в облаке.")
+            await self.need_models("video")
+            pih3 = (4 if form.get("accel") == "pih3_4" else 2,) + await self.pih3_setup(4 if form.get("accel") == "pih3_4" else 2)
+        elif form.get("accel") == "sla":
             miss = {mm["role"] for mm in self.missing}
             if not self.video_model_override("sla_lora") and ("sla_lora" in miss or "sla_lora" not in self.model_names):
                 raise web.HTTPBadRequest(text="Для быстрого режима нужен файл Turbo-SLA (около 2 ГБ). Нажмите «Скачать» под переключателем «Режим генерации» "
                                               "или выберите «Нормальное качество».")
             fast = self.model_names["sla_lora"]
-        graph, stages = wf.video_graph(self.model_names, prompt, width, height, seconds, seed, first, last, self.custom_loras("video"), fast)
+        smooth = form.get("smooth") if form.get("smooth") in ("x2", "60") and not self.rh() else None   # «Плавность»: 48 or 60 fps by RIFE
+        if smooth:
+            await self.need_rife_node(smooth)
+            await self.need_rife_ram(wf.frames(seconds), width, height, wf.FPS, smooth)
+        upscale = None
+        if form.get("upscale") == "relay" and not self.rh():   # «После генерации → увеличить ×2 (RelayVSR)»
+            await self.need_models("relayvsr")
+            await self.need_relay_node()
+            fps_k = (wf.rife_plan(wf.FPS, smooth)[2] / wf.FPS) if smooth else 1.0
+            if width * height * seconds * fps_k > wf.RELAY_PIXEL_SECONDS:   # the whole clip is enlarged in memory at once
+                ok = wf.RELAY_PIXEL_SECONDS / (width * height * fps_k)
+                raise web.HTTPBadRequest(text=f"Увеличение ×2 сразу после генерации: ролик слишком длинный. При {width}×{height}"
+                                              + (f" и {wf.rife_plan(wf.FPS, smooth)[2]:g} fps" if smooth else "")
+                                              + f" можно не больше {int(ok)} с (у вас {seconds:g} с). Сделайте ролик короче"
+                                              + (", выберите 24 fps" if smooth else "") + " или увеличьте потом отдельно.")
+            try:
+                upscale = min(1.0, max(0.0, float(form.get("up_detail", 0.7))))
+            except ValueError:
+                upscale = 0.7
+        if pih3:
+            graph, stages = wf.pih3_graph(self.model_names, prompt, width, height, seconds, seed, first, last, steps=pih3[0],
+                                          base=pih3[1], adapter=pih3[2], extra_loras=self.pih3_loras(self.custom_loras("video")),
+                                          smooth=smooth, upscale=upscale)
+        else:
+            graph, stages = wf.video_graph(self.model_names, prompt, width, height, seconds, seed, first, last, self.custom_loras("video"), fast, smooth, upscale)
         sub = "Зацикленное видео" if loop else "Кадр → кадр" if last else "Изображение → видео" if first else "Текст → видео"
         if fast:
             sub += " · быстрый черновик"
+        if pih3:
+            sub += f" · pi-H3 {pih3[0]} шага"
+        out_fps = wf.rife_plan(wf.FPS, smooth)[2] if smooth else None
+        if out_fps:
+            sub += f" · {out_fps:g} fps"
+        k = 2 if upscale is not None else 1
+        if k == 2:
+            sub += " · ×2 RelayVSR"
         return await self.queue(graph, stages, {
             "mode": "video", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality,
-            "len": seconds, "res": f"{width}×{height}", "seed": seed})
+            "len": seconds, "res": f"{width * k}×{height * k}", "seed": seed, **({"fps": out_fps} if out_fps else {}),
+            **({"to4k": True} if k == 2 and form.get("to4k") == "1" else {})})
 
     async def h_generate_lipsync(self, req):
         await self.need_models("lipsync")
@@ -4015,9 +4530,9 @@ class App:
                                      steps, ref_size, extra, pika)
         sub = f"{len(images)} карт." + (f", {len(videos)} видео" if videos else "") + (f", {len(audios)} аудио" if audios else "") \
             + f" · {steps} шагов" + (" · Pika" if pika else "")
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "refs", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed, "steps": steps, "ref_size": ref_size})
+            "res": f"{width}×{height}", "seed": seed, "steps": steps, "ref_size": ref_size}))
 
     async def long_source(self, item_id, uploaded, first_sec):
         """A video the user already has (from the library, or a file from the computer) to continue from: put it into ComfyUI and
@@ -4243,6 +4758,8 @@ class App:
                             values[key] = value
                         elif (key == "strength" or key.endswith("_strength")) and -10 <= float(value) <= 10:
                             values[key] = float(value)
+                        elif key in SHIFT_KEYS and 0 < float(value) <= 30:
+                            values[key] = float(value)
                         elif (key == "sampler" and value in samplers) or (key == "scheduler" and value in schedulers):
                             values[key] = value
                         else:
@@ -4255,12 +4772,7 @@ class App:
                 latest["models"] = picks
             else:
                 latest["tuning"] = tuning
-            if mode == "long":
-                self.config.update(studio_settings=latest)
-            else:
-                workspaces = dict(self.config.get("video_workspaces") or {})
-                workspaces[mode] = latest
-                self.config.update(video_workspaces=workspaces)
+            self.store_video_settings(mode, latest)
             return web.json_response({"ok": True})
 
         role = req.query.get("role")
@@ -4488,12 +5000,18 @@ class App:
             name = studio_video_name(k, draft=draft, test=test)
             tag_studio_outputs(graph, project, name)
             plan = wf.long_plan([sc[1] for sc in scenes], cont_first=bool(cont) or form.get("src_project") == "1", fresh=fresh)
+            post_fps = post_up = None
+            if not draft and not test:   # «Плавность» / «×2»: only for the good-quality scenes (a draft or a size test stays plain)
+                n_out = plan[k]["total"] - (plan[k]["ov"] if k and not fresh[k] else 0)   # the overlap with the previous scene is cut off before saving
+                smooth, post_up, post_fps = await self.post_options(form, n_out, width, height)
+                wf.post_video(graph, stages, models, seed, smooth, post_up, width, height)
             anchored = bool(end_state) and wf.can_anchor(plan[k]["total"], 0 if ((k == 0 and not cont) or (k < len(fresh) and fresh[k])) else plan[k]["ov"], plan[k + 1]["ov"])
-            sub = f"сцена {k + 1} из {len(scenes)}" + (" · музыка" if audio else " · звук от модели")
+            sub = f"сцена {k + 1} из {len(scenes)}" + (" · музыка" if audio else " · звук от модели") + self.post_sub(post_fps, post_up)
             return await self.queue(graph, stages, {
                 "mode": "long", "sub": sub + (" · черновик" if draft else f" · проба {width}×{height}" if test else ""), "prompt": scenes[k][0], "aspect": aspect, "q": quality,
                 "len": round((plan[k]["total"] - plan[k]["ov"]) / wf.FPS, 1), "res": f"{width}×{height}", "seed": seed,
                 "long": {"run": run, "part": k, "n": len(scenes), "draft": draft, "test": test, "anchored": anchored},
+                **({"to4k": True} if post_up is not None and form.get("to4k") == "1" else {}),
                 **({**project_meta, "studio_video_name": name} if project else {})},
                 studio_tune=tune, studio_lora=dmad if draft else fin)
         graph, stages = wf.long_graph(models, scenes, width, height, seed, images, audio, start,
@@ -4502,9 +5020,14 @@ class App:
         tag_studio_outputs(graph, project, name)
         run = re.sub(r"[^A-Za-z0-9]", "", form.get("run", ""))[:32]
         total = wf.long_plan([sc[1] for sc in scenes], fresh=fresh)[-1]["acc"] / wf.FPS
-        sub = f"{len(scenes)} сцен · {len(images)} карт." + (", музыка" if audio else ", звук от модели") + (" · черновик" if draft else "")
+        post_fps = post_up = None
+        if not draft:   # the whole video in one file: «Плавность» / «×2» over all of it (memory permitting)
+            smooth, post_up, post_fps = await self.post_options(form, round(total * wf.FPS), width, height)
+            wf.post_video(graph, stages, models, seed, smooth, post_up, width, height)
+        sub = f"{len(scenes)} сцен · {len(images)} карт." + (", музыка" if audio else ", звук от модели") + (" · черновик" if draft else "") + self.post_sub(post_fps, post_up)
         meta = {"mode": "long", "sub": sub, "prompt": "\n\n".join(sc[0] for sc in scenes), "aspect": aspect, "q": quality,
                 "len": round(total, 1), "res": f"{width}×{height}", "seed": seed,
+                **({"to4k": True} if post_up is not None and form.get("to4k") == "1" else {}),
                 **({**project_meta, "studio_video_name": name} if project else {})}
         if run:
             meta["long"] = {"run": run, "part": len(scenes) - 1, "n": len(scenes), "all": True}
@@ -6616,9 +7139,9 @@ class App:
         graph, stages = wf.actor_graph(self.model_names, wf.lipsync_prompt(prompt, len(images), int(form.get("_nown") or 0)), width, height, seconds, seed,
                                        images, audios, realism, self.custom_loras("actor"), videos)
         sub = f"{len(images)} карт." + (f", голос ({len(audios)})" if audios else ", без голоса") + " · 10 шагов"
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "actor", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed})
+            "res": f"{width}×{height}", "seed": seed}))
 
     async def h_generate_swap(self, req):
         """Preset «Замена персонажа»: one video + up to two character pictures, the app writes the prompt."""
@@ -6680,10 +7203,10 @@ class App:
             snd = form.get("sound") if form.get("sound") in ("original", "lock", "model") else "original"
             graph, stages = wf.swap_graph(names, text, width, height, seconds, seed, images, videos[0], loras, pika, snd,
                                              small_ref=form.get("small_ref") == "1")
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "swap", "sub": "Замена персонажа" + (f", планов: {len(shots)}" if shots else (f" ({len(images)})" if len(images) > 1 else "")) + (" · Pika" if pika else ""),
             "prompt": prompt or whos[0], "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed})
+            "res": f"{width}×{height}", "seed": seed}))
 
     async def action_setup(self):
         """What the original action workflow needs and what this ComfyUI has."""
@@ -6741,9 +7264,9 @@ class App:
             req_inputs = [k for k in (s["refiner_def"]["input"].get("required") or {}) if k != "sigmas"]
             graph["13"]["inputs"] = {"sigmas": ["10", 0], **dict(zip(req_inputs, [1, 0.7, 0.0, "cosine"]))}
         sub = ("точная копия workflow" if s["faithful"] else "упрощённая схема") + f" · {len(images)} карт."
-        return await self.queue(graph, stages, {
+        return await self.queue(graph, stages, await self.with_post(form, graph, stages, seconds, width, height, seed, {
             "mode": "action", "sub": sub, "prompt": prompt, "aspect": aspect, "q": quality, "len": seconds,
-            "res": f"{width}×{height}", "seed": seed, "faithful": s["faithful"]})
+            "res": f"{width}×{height}", "seed": seed, "faithful": s["faithful"]}))
 
     # ---------- audio: voice / music separation (MelBand RoFormer through ComfyUI) ----------
 
@@ -8240,8 +8763,178 @@ class App:
             return web.json_response({"error": "Не удалось переместить файл в корзину"}, status=500)
         return web.json_response({"ok": True, "recycled": res["recycled"]})
 
+    # ---------- the user's own folders in the Library (Библиотека → Папки) ----------
+
+    LIB_VIDEO = (".mp4", ".webm", ".mov", ".mkv", ".m4v")
+    LIB_IMAGE = (".png", ".jpg", ".jpeg", ".webp")
+
+    def lib_folders(self):
+        return [f for f in (self.config.get("lib_folders") or []) if isinstance(f, str)]
+
+    @staticmethod
+    def _norm(p):
+        try:
+            return os.path.normcase(str(Path(p).resolve()))
+        except OSError:
+            return os.path.normcase(str(p))
+
+    @staticmethod
+    def _media_info(path, video):
+        """(width, height, seconds) of a file found in a folder; zeros when it cannot be read."""
+        try:
+            import cv2
+            if video:
+                cap = cv2.VideoCapture(str(path))
+                try:
+                    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+                    n = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+                    return int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0), (n / fps if fps > 0 else 0.0), fps
+                finally:
+                    cap.release()
+            import numpy as np
+            data = np.fromfile(str(path), dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_REDUCED_COLOR_8)
+            if img is None:
+                return 0, 0, 0.0, 0
+            h, w = img.shape[:2]
+            return w * 8, h * 8, 0.0, 0   # read at 1/8 for speed: the size is close enough for the list
+        except Exception:
+            return 0, 0, 0.0, 0
+
+    def _scan_folder_sync(self, folder, known, hidden, limit=3000):
+        """New media files under one folder (not in the Library yet, not hidden): Library items, newest first."""
+        found = []
+        root = Path(folder)
+        if not root.is_dir():
+            return found
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d.lower() not in ("temp", "tmp", "__pycache__")]
+            for fn in filenames:
+                ext = os.path.splitext(fn)[1].lower()
+                video = ext in self.LIB_VIDEO
+                if not video and ext not in self.LIB_IMAGE:
+                    continue
+                p = Path(dirpath) / fn
+                key = self._norm(p)
+                if key in known or key in hidden:
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.st_size < 10 * 1024:
+                    continue
+                found.append((st.st_mtime, p, video))
+                if len(found) >= limit:
+                    break
+            if len(found) >= limit:
+                break
+        found.sort(key=lambda x: x[0])
+        items = []
+        for mtime, p, video in found:
+            w, h, secs, fps = self._media_info(p, video)
+            it = {"id": uuid.uuid4().hex[:12], "date": datetime.fromtimestamp(mtime).isoformat(timespec="seconds"), "fav": False,
+                  "mode": "import", "sub": f"Папка: {root.name}", "prompt": p.stem, "aspect": "", "q": "",
+                  "len": round(secs, 1), "res": f"{w}×{h}" if w and h else "", "seed": 0, "imported": True,
+                  "file": {"type": "local", "path": str(p), "filename": p.name}, "ext": p.suffix.lstrip(".").lower()}
+            if not video:
+                it["kind"] = "image"
+            elif fps and abs(fps - 24) > 1:
+                it["fps"] = round(fps, 2)
+            items.append(it)
+        return items
+
+    async def scan_lib_folders(self, only=None):
+        """Brings new files of the user's folders into the Library. Returns how many were added."""
+        folders = [only] if only else self.lib_folders()
+        if not folders:
+            return 0
+        known = set()
+        for x in self.library.items:
+            try:
+                p = self.file_path(x)
+                if p:
+                    known.add(self._norm(p))
+            except Exception:
+                pass
+        hidden = {os.path.normcase(h) for h in (self.config.get("lib_hidden") or []) if isinstance(h, str)}
+        added = 0
+        for f in folders:
+            new = await asyncio.to_thread(self._scan_folder_sync, f, known, hidden)
+            for it in new:
+                self.library.items.insert(0, it)
+                known.add(self._norm(it["file"]["path"]))
+            added += len(new)
+        if added:
+            self.library.save()
+            await self.broadcast({"type": "library_changed", "added": added})
+        return added
+
+    async def h_lib_folders(self, req):
+        """GET: the folders; POST {add} / {remove} / {rescan}: change them (adding one brings its files in at once)."""
+        if req.method == "POST":
+            b = await req.json()
+            folders = self.lib_folders()
+            add = str(b.get("add") or "").strip().strip('"')
+            rem = str(b.get("remove") or "").strip()
+            added = 0
+            if add:
+                if not Path(add).is_dir():
+                    return web.json_response({"error": "Папка не найдена"}, status=400)
+                if self._norm(add) not in {self._norm(f) for f in folders}:
+                    folders.append(add)
+                    self.config.update(lib_folders=folders)
+                added = await self.scan_lib_folders(add)
+            elif rem:
+                folders = [f for f in folders if self._norm(f) != self._norm(rem)]
+                self.config.update(lib_folders=folders)
+                if b.get("drop_items"):   # take its files out of the list (the files themselves stay on disk)
+                    root = self._norm(rem).rstrip("\\/") + os.sep
+                    keep = [x for x in self.library.items
+                            if not (x.get("imported") and self._norm(x["file"].get("path", "")).startswith(root))]
+                    if len(keep) != len(self.library.items):
+                        self.library.items = keep
+                        self.library.save()
+            elif b.get("rescan"):
+                added = await self.scan_lib_folders()
+            return web.json_response({"folders": self.lib_info(), "added": added, "suggest": self.lib_suggest()})
+        return web.json_response({"folders": self.lib_info(), "added": 0, "suggest": self.lib_suggest()})
+
+    def lib_suggest(self):
+        """Other folders next to the program's own one in ComfyUI's output (OutputSwarmUI, video, …), not added yet."""
+        out = []
+        try:
+            if self.output_dir and Path(self.output_dir).is_dir():
+                have = {self._norm(f) for f in self.lib_folders()}
+                for d in sorted(Path(self.output_dir).iterdir()):
+                    if d.is_dir() and d.name.lower() not in ("h3workspace", "temp", "tmp", "_output_images_will_be_put_here") \
+                            and not d.name.startswith(".") and self._norm(d) not in have:
+                        out.append(str(d))
+        except OSError:
+            pass
+        return out[:20]
+
+    def lib_info(self):
+        out = []
+        for f in self.lib_folders():
+            root = self._norm(f).rstrip("\\/") + os.sep
+            n = sum(1 for x in self.library.items if x.get("imported") and self._norm(x["file"].get("path", "")).startswith(root))
+            out.append({"path": f, "count": n, "exists": Path(f).is_dir()})
+        return out
+
     async def delete_items(self, items):
-        """Library items to the Recycle Bin (the original and the program's own copy), all files in one go."""
+        """Library items to the Recycle Bin (the original and the program's own copy), all files in one go.
+        A file from the user's own folder is not touched: it is only hidden from the Library."""
+        imported = [x for x in items if x.get("imported")]
+        if imported:
+            hidden = list(self.config.get("lib_hidden") or [])
+            for x in imported:
+                hidden.append(self._norm(x["file"].get("path", "")))
+                self.library.remove(x["id"])
+            self.config.update(lib_hidden=hidden[-20000:])
+            items = [x for x in items if not x.get("imported")]
+            if not items:
+                return {"done": [x["id"] for x in imported], "failed": [], "recycled": False}
         todo, files = [], {}
         for item in items:
             paths = {p for p in (self.file_path(item), Path(item["local"]) if item.get("local") else None) if p and p.exists()}
@@ -9260,6 +9953,7 @@ def build_app(comfy_override=None):
         *dlss_setup.routes(state),
         web.post("/api/upscale", state.h_upscale),
         web.post("/api/upscale_file", state.h_upscale_file),
+        web.get("/api/rife_check", state.h_rife_check),
         web.post("/api/grain", state.h_grain),
         web.get("/api/texture/info", state.h_texture_info),
         web.post("/api/texture/prepare", state.h_texture_prepare),
@@ -9329,6 +10023,8 @@ def build_app(comfy_override=None):
         web.get("/api/long/state", state.h_long_state),
         web.get("/api/long/settings", state.h_studio_settings),
         web.post("/api/long/settings", state.h_studio_settings),
+        web.get("/api/own/presets", state.h_own_presets),
+        web.post("/api/own/presets", state.h_own_presets),
         web.get("/api/long/project", state.h_long_project),
         web.post("/api/long/project", state.h_long_project),
         web.get("/api/long/ref/{run}/{name}", state.h_long_ref),
@@ -9385,6 +10081,9 @@ def build_app(comfy_override=None):
         web.patch("/api/library/{id}", state.h_library_patch),
         web.delete("/api/library/{id}", state.h_library_delete),
         web.post("/api/library/delete", state.h_library_delete_many),
+        web.get("/api/library/folders", state.h_lib_folders),
+        web.get("/api/pih3_check", state.h_pih3_check),
+        web.post("/api/library/folders", state.h_lib_folders),
         web.post("/api/library/trash", state.h_library_trash),
         web.post("/api/frame", state.h_frame_save),
         web.get("/api/rhlib", state.h_rhlib_get),

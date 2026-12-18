@@ -1,0 +1,44 @@
+# Personal (unsigned) build of the modified version: runs on every push to the own-build branch (or by hand).
+# The installer is attached to a DRAFT release of this fork (visible only to the owner).
+name: Build own (unsigned)
+
+on:
+  push:
+    branches: ["own-build"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Build the app (PyInstaller)
+        run: python -m PyInstaller app/build/h3studio.spec --noconfirm --distpath app/build/dist --workpath app/build/work
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+      - name: Build the installer
+        id: ver
+        shell: pwsh
+        run: |
+          $ver = python -c "from app.version import APP_VERSION; print(APP_VERSION)"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /dAppVersion=$ver app/build/h3studio.iss
+      - name: Draft release with the installer
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/output/Minimax.H3.Workspace-Setup.exe
+          draft: true
+          tag_name: own-${{ steps.ver.outputs.version }}-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: "Изменённая сборка ${{ steps.ver.outputs.version }}-${{ github.run_number }} (Плавность, ×2, 4K, пресеты)"
+          body: |
+            Неофициальная изменённая сборка. Автор программы: Yuliya Padina, https://github.com/Yuliya1310/minimax-h3-workspace
+            Добавлено: «Плавность» (RIFE 48/60 fps), ×2 RelayVSR и «До 4K», pi-H3, папки в Библиотеке, лог и вшивание промптов, настройки как в SwarmUI. Установщик не подписан.

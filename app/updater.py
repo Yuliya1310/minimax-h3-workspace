@@ -119,5 +119,8 @@ def is_workspace_build():
             and (build_dir.parent / "version.py").is_file())
 
 
+OWN_BUILD = True   # the modified build (Ruf790): the author's installer would replace it and remove the own features
+
+
 def can_update():
-    return bool(getattr(sys, "frozen", False)) and not is_workspace_build()
+    return bool(getattr(sys, "frozen", False)) and not is_workspace_build() and not OWN_BUILD

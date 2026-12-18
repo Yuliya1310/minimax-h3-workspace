@@ -124,6 +124,7 @@ class DurationEndpointTests(unittest.IsolatedAsyncioTestCase):
             rh=lambda: False,
             read_form=AsyncMock(return_value=(fields, {}, 'Test', '16:9', '480p', 42)),
             comfy_json=AsyncMock(return_value=(200, {'Video Slice': {}})),
+            with_post=AsyncMock(side_effect=lambda *a: a[-1]),   # own build: «Плавность» / «×2»
             queue=AsyncMock(return_value='queued'))
         report = {'ready': True, 'sol': None, 'names': {
             k: k + '.safetensors' for k in ('base', 'adapter', 'text_encoder', 'video_vae', 'audio_vae')}}

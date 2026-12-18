@@ -1557,6 +1557,7 @@ button[data-generating]::before{content:'';position:absolute;inset:0;border-radi
 button[data-generating]::after{content:attr(data-generating);position:absolute;inset:0;display:grid;place-items:center;padding:0 6px;color:var(--text);font-size:min(1em,13px);line-height:1.15;text-align:center;white-space:normal;pointer-events:none}
 @keyframes generation-sweep{from{background-position:100% 0}to{background-position:0 0}}
 @media(prefers-reduced-motion:reduce){button[data-generating]::before{animation:none}}
+.card.over { outline: 2px dashed var(--accent, #e0405a); outline-offset: 2px; }
 .generation-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
 .generation-actions>button{flex:1 1 11em;width:auto}
 #promptLibraryCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,168px),1fr));gap:10px}
@@ -1611,7 +1612,7 @@ dialog.prompt-detail{width:min(720px,calc(100vw - 32px))}
       <div class="brand-mark">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><path d="M3 12h2M7 7v10M11 4v16M15 8v8M19 10v4M21 12h0"/></svg>
       </div>
-      <div><div class="brand-name">Minimax H3</div><div class="brand-sub">Workspace · локальная генерация</div><div class="brand-sub" title="Лицензия: пользоваться можно бесплатно, указание автора обязательно">© 2026 Yuliya Padina</div><div class="brand-sub" id="appVer" style="opacity:.75"></div><a href="#" class="brand-sub" id="appUpd" style="opacity:.75;text-decoration:underline">Проверить обновления</a></div>
+      <div><div class="brand-name">Minimax H3</div><div class="brand-sub">Workspace · локальная генерация</div><div class="brand-sub" title="Лицензия: пользоваться можно бесплатно, указание автора обязательно">© 2026 Yuliya Padina</div><div class="brand-sub" title="Изменённая версия (не официальная сборка автора): «Плавность» RIFE, ×2 RelayVSR и «До 4K», pi-H3, папки в Библиотеке, лог промптов, настройки как в SwarmUI" style="color:var(--pink)">Изменённая сборка</div><div class="brand-sub" id="appVer" style="opacity:.75"></div><a href="#" class="brand-sub" id="appUpd" style="opacity:.75;text-decoration:underline">Проверить обновления</a></div>
     </div>
 
     <div class="zoom-btns" id="uiZoom" title="Размер интерфейса (или Ctrl + колесо мыши)" style="margin:0 0 8px 4px"><button class="btn" id="uiSm" type="button">А−</button><small id="uiPct">100%</small><button class="btn" id="uiLg" type="button">А+</button></div>
@@ -2279,6 +2280,7 @@ dialog.prompt-detail{width:min(720px,calc(100vw - 32px))}
           <button class="chip" data-f="action">Экшн</button>
           <button class="chip" data-f="long">Длинное</button>
           <button class="chip" data-f="custom">Свои</button>
+          <button class="chip" data-f="import">📂 Из папок</button>
           <button class="chip" data-f="td">3D</button>
           <button class="chip" data-f="voicelab">Voice Lab</button>
           <button class="chip" data-f="icons">2D Animation</button>
@@ -2294,6 +2296,7 @@ dialog.prompt-detail{width:min(720px,calc(100vw - 32px))}
         <button class="btn danger" id="bulkDel" hidden>Удалить выбранные</button>
         <button class="btn danger" id="libEmptyTrash" type="button" hidden>Очистить корзину</button>
         <span class="zoom-btns" title="Размер значков (или Ctrl + колесо мыши)"><button class="btn" id="libSm" type="button">−</button><button class="btn" id="libLg" type="button">+</button></span>
+        <button class="btn" id="libFolders" type="button" title="Показывать в Библиотеке видео и картинки из других папок (например, OutputSwarmUI или video в output ComfyUI)">📂 Папки</button>
         <button class="btn" id="selToggle">Выбрать</button>
       </div>
       <div class="lib" id="lib"></div>
@@ -2677,6 +2680,7 @@ function connectEvents() {
     if (m.type === 'agent_setup') { onAgentSetup(m); return; }
     if (m.type === 'mdl') { onMdl(m); return; }
     if (m.type === 'td_dl') { if (m.page === 'accelerated') document.dispatchEvent(new CustomEvent('accelerated-download', { detail: m })); else window.tdOnDl?.(m); return; }
+    if (m.type === 'library_changed') { reloadLib(); return; }
     qHandle(m);
     const fn = promptHandlers.get(m.prompt_id);
     if (fn) fn(m);
@@ -3766,9 +3770,18 @@ function previewPanel(el, st, opts) {
     </div>
     <button class="go"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg>Сгенерировать</button>
     <button class="stop" hidden><i></i>Остановить генерацию</button>
+    <label class="own-batch" hidden style="display:flex;gap:8px;align-items:center;justify-content:center;font-size:13px;margin-top:8px">Пакет:
+      <input type="number" class="own-batch-n" min="1" max="20" step="1" value="1" style="width:64px"> <span class="hint own-batch-h">один ролик</span></label>
     <div class="cloud-line" hidden>☁ Генерация пойдёт в облако <b>RunningHub</b> (переключить — в разделе «Настройки»)</div>
     <div class="status"></div>`;
   const frame = $('.frame', el), go = $('.go', el), stopB = $('.stop', el), status = $('.status', el);
+  /* own build: «Пакет» — the same task N times with other seeds (as SwarmUI's Images count); not for the scene studios */
+  const batchBox = $('.own-batch', el), batchIn = $('.own-batch-n', el);
+  const batchN = () => batchBox.hidden ? 1 : Math.max(1, Math.min(20, Math.round(+batchIn.value) || 1));
+  const batchHint = () => { const n = batchN(); $('.own-batch-h', el).textContent = n === 1 ? 'один ролик'
+    : st.seedFixed && st.seed ? `${n} шт. · seed ${st.seed}, +1, +2…` : `${n} шт. · каждый со своим случайным seed`; };
+  batchBox.hidden = !(opts.real && !opts.noBatch);
+  batchIn.oninput = batchHint; batchHint();
   if (opts.compactPreview) {
     const tools = document.createElement('div');
     tools.className = 'lip-preview-tools';
@@ -3839,13 +3852,18 @@ function previewPanel(el, st, opts) {
     save: ['Сохраняем файл…', 0.98, 'сохранение'],
   };
   const goText = () => opts.goLabel ? opts.goLabel() : 'Сгенерировать';
-  async function realStart(source) {
+  async function realStart(source, copy = null) {
     const meta = opts.meta();
     go.disabled = true; generationSubmitting(go, true, 'queueable'); if (!run) status.textContent = 'Отправляем задание в ComfyUI…';
     if (source) generationSubmitting(source, true);
     let res;
     try {
-      const r = await fetch(opts.real.url, { method: 'POST', body: await opts.real.form() });
+      const body = await opts.real.form();
+      if (copy !== null && body instanceof FormData) {   // «Пакет»: the fixed seed counts up, otherwise every copy gets its own
+        if (st.seedFixed && st.seed && /^\d+$/.test(String(st.seed))) body.set('seed', String(BigInt(st.seed) + BigInt(copy)));
+        else body.set('seed', String(Math.floor(Math.random() * 2 ** 40)));
+      }
+      const r = await fetch(opts.real.url, { method: 'POST', body });
       const txt = await r.text();
       try { res = JSON.parse(txt); } catch { res = { error: txt }; }
       if (!r.ok) throw new Error(res.error || r.statusText);
@@ -3971,7 +3989,15 @@ function previewPanel(el, st, opts) {
     const err = opts.validate(); if (err) { status.textContent = err; return; }
     if (API) {
       if (!opts.real) { status.textContent = 'Этот режим ещё не подключён к ComfyUI — пока работает «Image-to-Video»'; return; }
-      return realStart(source);
+      const n = batchN();
+      if (n === 1) return realStart(source);
+      return (async () => {
+        for (let k = 0; k < n; k++) {
+          status.textContent = `Пакет: отправляем ${k + 1} из ${n}…`;
+          await realStart(k === n - 1 ? source : null, k);
+        }
+        toast(`Пакет: ${n} заданий в очереди. Готовые ролики появятся в Библиотеке`);
+      })();
     }
     const [w, h] = resFor(st.aspect, st.q);
     live.width = 480; live.height = Math.round(480 * h / w);
@@ -4259,9 +4285,9 @@ const vPrev = previewPanel($('#vPreview'), V, {
   extraLabel: 'Режим',
   extra: () => V.first && V.last ? 'Кадр → кадр' : V.first ? 'Изображение → видео' : 'Текст → видео',
   validate: () => RHV.on && rhCheck('video') ? rhCheck('video') : vRm && vRm.check() ? vRm.check() : !$('#vPrompt').value.trim() ? 'Напишите промпт' : '',
-  passes: () => [V.accel === 'sla' ? 4 : 8],
+  passes: () => [V.accel === 'sla' ? 4 : V.accel === 'pih3' ? 2 : V.accel === 'pih3_4' ? 4 : 8],
   get cloud() { return RHV.on; },
-  goLabel: () => RHV.on ? 'Сгенерировать на RunningHub' : V.accel === 'sla' ? 'Сгенерировать черновик' : 'Сгенерировать',
+  goLabel: () => RHV.on ? 'Сгенерировать на RunningHub' : V.accel === 'sla' ? 'Сгенерировать черновик' : String(V.accel).startsWith('pih3') ? 'Сгенерировать (pi-H3)' : 'Сгенерировать',
   target: () => $('#dFirst img'),
   real: {
     get url() { return RHV.on ? '/api/generate/rh_video' : '/api/generate/video?workspace=1'; },
@@ -4273,7 +4299,9 @@ const vPrev = previewPanel($('#vPreview'), V, {
       seedForm(V, fd);
       const rmF = vRm && !$('#dFirst')._file ? vRm.files()[0] : null;   // no first frame of its own: the first picture of the chosen card
       if ($('#dFirst')._file || rmF) fd.append('first', $('#dFirst')._file || rmF);
-      fd.append('accel', V.accel === 'sla' && !RHV.on ? 'sla' : '');
+      fd.append('accel', !RHV.on && ['sla', 'pih3', 'pih3_4'].includes(V.accel) ? V.accel : '');
+      if (V.smooth && !RHV.on) fd.append('smooth', V.smooth);
+      if (V.up && !RHV.on) { fd.append('upscale', 'relay'); fd.append('up_detail', String((Number.isFinite(+V.upDetail) && V.upDetail != null ? +V.upDetail : 70) / 100)); if (V.up4k) fd.append('to4k', '1'); }
       if (RHV.on) { fd.append('wf', rhWf('video')); fd.append('instance', RHC.instance); }
       const loop = $('#vLoop').checked && ($('#dFirst')._file || rmF);
       if (loop) fd.append('loop', '1');
@@ -4285,17 +4313,35 @@ const vPrev = previewPanel($('#vPreview'), V, {
   onDone: item => addToLib(item),
 });
 $('#vLoop').onchange = () => { $('#dLast').style.opacity = $('#vLoop').checked ? .4 : ''; vPrev(); };
-const vUpd = paramsCard($('#vParams'), V, { n: 3, duration: true, onChange: () => { vAccUpd(); vPrev(); vMode(); },
+const vUpd = paramsCard($('#vParams'), V, { n: 3, duration: true, onChange: () => { vAccUpd(); vSmUpd(); vPrev(); vMode(); },
   extraRow: `<div class="row"><div class="row-l">Режим генерации</div>
-    <div class="seg v-accel" style="grid-template-columns:1fr 1fr"><button type="button" data-ac="normal">✨ Нормальное качество<small>для готового видео · 8 шагов</small></button><button type="button" data-ac="sla">⚡ Быстрый черновик<small>только для пробы · качество хуже</small></button></div>
-    <div class="hint v-achint" hidden></div><div class="hint v-acnow" style="margin-top:6px"></div></div>` });
+    <div class="seg v-accel" style="grid-template-columns:1fr 1fr"><button type="button" data-ac="normal">✨ Нормальное качество<small>для готового видео · 8 шагов</small></button><button type="button" data-ac="sla">⚡ Быстрый черновик<small>только для пробы · качество хуже</small></button><button type="button" data-ac="pih3">🚀 pi-H3 · 2 шага<small>очень быстро · нужен подробный промпт</small></button><button type="button" data-ac="pih3_4">🚀 pi-H3 · 4 шага<small>быстро · чище, чем 2 шага</small></button></div>
+    <div class="hint v-achint" hidden></div><div class="hint v-acnow" style="margin-top:6px"></div></div>
+    <div class="row v-smrow"><div class="row-l">Плавность (fps)</div>
+    <div class="seg v-smooth" style="grid-template-columns:1fr 1fr 1fr"><button type="button" data-sm="">24 fps<small>как делает модель</small></button><button type="button" data-sm="x2">48 fps<small>RIFE ×2 · плавно</small></button><button type="button" data-sm="60">60 fps<small>RIFE · дольше</small></button></div>
+    <div class="hint v-smhint" style="margin-top:6px"></div></div>
+    <div class="row v-uprow"><div class="row-l">После генерации</div>
+    <label class="cw-chk" style="cursor:pointer"><input type="checkbox" class="v-up"> <span><b>Увеличить ×2 (RelayVSR)</b> — сразу в том же задании, на выходе готовый ролик <small class="v-upres" style="color:var(--muted)"></small></span></label>
+    <label class="cw-chk v-up4k-l" style="cursor:pointer;margin-top:8px"><input type="checkbox" class="v-up4k"> <span><b>и сразу до 4K</b> — после ×2 ffmpeg масштабирует до 3840 по длинной стороне <small class="v-4kres" style="color:var(--muted)"></small></span></label>
+    <label class="v-updet" style="display:block;font-size:13px;margin-top:8px"><b>Детали: <span class="v-updetv">70</span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" class="v-updetr" min="0" max="100" step="5" value="70" style="width:100%"></label>
+    <div class="hint v-uphint" style="margin-top:6px"></div></div>` });
 $('#vParams .card-h').after($('#vParams .v-accel').closest('.row'));   // the choice of the mode is the first thing in the settings
 function vAccUpd() {
-  $$('.v-accel button').forEach(b => b.classList.toggle('on', (b.dataset.ac === 'sla') === (V.accel === 'sla')));
+  if (!['normal', 'sla', 'pih3', 'pih3_4'].includes(V.accel)) V.accel = 'normal';
+  $$('.v-accel button').forEach(b => b.classList.toggle('on', b.dataset.ac === V.accel));
   const now = $('.v-acnow'); if (now) now.innerHTML = V.accel === 'sla' ? '<b>Сейчас выбран черновик:</b> картинка будет заметно хуже. Для готового видео нажмите «Нормальное качество».' : 'После запуска программы всегда выбрано «Нормальное качество».';
 }
 async function vAccCheck() {
   const hint = $('.v-achint'); hint.hidden = true; hint.innerHTML = '';
+  if (String(V.accel).startsWith('pih3')) {   // pi-H3: ComfyUI-piFlow, the FL2VA base model and the adapter must be in ComfyUI
+    hint.hidden = false; hint.textContent = 'pi-H3 1.5: видео за 2 или 4 шага вместо 8. Работает по тексту, первому и последнему кадру. Проверяю файлы…';
+    try {
+      const r = await (await fetch('/api/pih3_check?steps=' + (V.accel === 'pih3_4' ? 4 : 2))).json();
+      hint.innerHTML = r.ok ? '✅ pi-H3 готов. Пишите подробный промпт (кто, что делает, камера, звук): с короткими промптами pi-H3 1.5 работает хуже.'
+                            : '⚠️ ' + esc(r.error || 'pi-H3 недоступен');
+    } catch { hint.textContent = 'Не удалось проверить pi-H3: запущен ли ComfyUI?'; }
+    return;
+  }
   if (V.accel !== 'sla') return;
   try {
     const st = await (await fetch('/api/status')).json();
@@ -4312,6 +4358,39 @@ $('#vParams').addEventListener('click', e => {
   V.accel = b.dataset.ac; vAccUpd(); vAccCheck(); vPrev();
 });
 vAccUpd(); vAccCheck();
+function vSmUpd(check) {   // «Плавность»: the model always makes 24 fps; 48 / 60 fps come from in-between frames (RIFE) added after decoding
+  if (!['', 'x2', '60'].includes(V.smooth || '')) V.smooth = '';
+  $$('.v-smooth button').forEach(b => b.classList.toggle('on', b.dataset.sm === (V.smooth || '')));
+  vUpUpd();
+  const h = $('.v-smhint'); if (!h) return;
+  h.innerHTML = !V.smooth ? 'Модель MiniMax H3 делает 24 кадра в секунду. 48 и 60 fps — это дорисованные промежуточные кадры, скорость движения та же.'
+    : 'После генерации добавятся промежуточные кадры (узел ComfyUI-Frame-Interpolation): +' + (V.smooth === '60' ? '1–3 мин' : 'полминуты–минута') + ' к ролику. Оперативной памяти нужно больше.';
+  if (V.smooth && check) fetch('/api/rife_check').then(r => r.json()).then(rf => {
+    if (!rf.rife) h.innerHTML = '<b style="color:var(--pink)">В вашем ComfyUI нет узла RIFE.</b> Установите ComfyUI-Frame-Interpolation через ComfyUI-Manager (поиск «Frame Interpolation») и перезапустите ComfyUI.';
+    else if (V.smooth === '60' && !rf.vhs) h.innerHTML = '<b style="color:var(--pink)">Для 60 fps нужен ещё узел ComfyUI-VideoHelperSuite.</b> Или выберите 48 fps.';
+  }).catch(() => {});
+}
+$('#vParams').addEventListener('click', e => { const b = e.target.closest('.v-smooth button'); if (!b) return; V.smooth = b.dataset.sm; vSmUpd(true); vPrev(); });
+function vUpUpd() {   // «После генерации → ×2 RelayVSR»: the whole clip is enlarged in memory, so it has a length limit (as in «Увеличить»)
+  const cb = $('#vParams .v-up'); if (!cb) return;
+  cb.checked = !!V.up;
+  const det = Number.isFinite(+V.upDetail) && V.upDetail !== '' && V.upDetail != null ? Math.min(100, Math.max(0, +V.upDetail)) : 70;
+  $('#vParams .v-updet').hidden = !V.up; $('#vParams .v-updetr').value = det; $('#vParams .v-updetv').textContent = det;
+  $('#vParams .v-updetr').style.setProperty('--p', det + '%');
+  $('#vParams .v-up4k-l').hidden = !V.up; $('#vParams .v-up4k').checked = !!V.up4k;
+  const [w, h] = V.cw && V.ch ? [r32(+V.cw), r32(+V.ch)] : resFor(V.aspect, V.q), k = V.smooth === '60' ? 2.5 : V.smooth ? 2 : 1;
+  $('#vParams .v-upres').textContent = `· ${w * 2}×${h * 2}`;
+  $('#vParams .v-4kres').textContent = '· ' + (w >= h ? `3840×${Math.round(3840 * h / w / 2) * 2}` : `${Math.round(3840 * w / h / 2) * 2}×3840`);
+  const maxS = Math.floor(16 * 1376 * 768 / (w * h * k)), hint = $('#vParams .v-uphint');
+  if (!V.up) { hint.textContent = 'Можно и потом: «Увеличить» у готового видео в Библиотеке.'; return; }
+  hint.innerHTML = V.dur > maxS ? `<b style="color:var(--pink)">Ролик слишком длинный для увеличения в одном задании:</b> при ${w}×${h}${k > 1 ? ' и ' + (k === 2 ? 48 : 60) + ' fps' : ''} можно до ${maxS} с. Сократите длительность${k > 1 ? ' или выберите 24 fps' : ''}.`
+    : `Плавность (если выбрана) делается до увеличения: так быстрее и нужно меньше памяти.`;
+}
+$('#vParams').addEventListener('change', e => {
+  if (e.target.classList.contains('v-up4k')) { V.up4k = e.target.checked; return; }
+  if (!e.target.classList.contains('v-up')) return; V.up = e.target.checked; vUpUpd(); vPrev(); });
+$('#vParams').addEventListener('input', e => { if (!e.target.classList.contains('v-updetr')) return; V.upDetail = +e.target.value; $('#vParams .v-updetv').textContent = e.target.value; e.target.style.setProperty('--p', e.target.value + '%'); });
+vSmUpd(true);
 function vMode() {
   $('#vMode').textContent = 'Режим: ' + (V.first && V.last ? 'видео между двумя кадрами' : V.first ? 'изображение → видео' : 'видео по тексту');
   $('#dLast').classList.toggle('disabled', !V.first);
@@ -4405,7 +4484,7 @@ document.addEventListener('rhgpu', () => lPrev());
 function rhVidOn(on) {   // «Облако RunningHub» → Fast Video: the same page, the task goes to RunningHub
   RHV.on = on; $('#rhVidConn').hidden = !on; const mv = $('#view-video .mdl-pick'); if (mv) mv.hidden = on;
   const graphSettings = $('#view-video .studio-settings'); if (graphSettings) graphSettings.hidden = on;
-  $$('#vParams .v-accel').forEach(b => { const r = b.closest('.row'); if (r) r.hidden = on; });   // «Быстрый черновик» (Turbo-SLA) is not in the RunningHub workflow
+  $$('#vParams .v-accel, #vParams .v-smooth, #vParams .v-up').forEach(b => { const r = b.closest('.row'); if (r) r.hidden = on; });   // «Быстрый черновик» (Turbo-SLA) and «Плавность» are not in the RunningHub workflow
   $('#view-video h1').textContent = on ? 'Image-to-Video · RunningHub' : 'Image-to-Video';
   if (on) rhLoadConn().then(() => mountRhConn($('#rhVidConn'), 'video'));
   vPrev();
@@ -5190,6 +5269,43 @@ function studioSettingsPanel(mode, onSteps) {
     + '<section class="studio-group"><b>LoRA</b><div class="studio-loras"></div><div class="studio-custom"></div></section>'
     + '<section class="studio-group"><b>Параметры генерации</b><div class="studio-presets"></div></section></div>';
   const content = $('.studio-content', panel), status = $('.studio-status', panel);
+  {   // own build: named presets of these settings, as in SwarmUI
+    const box = document.createElement('section');
+    box.className = 'studio-group own-presets';
+    box.innerHTML = '<b>Пресеты</b><div class="own-preset-row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+      + '<select class="own-preset-pick" style="min-width:160px"></select>'
+      + '<button type="button" class="btn mini own-preset-apply">Применить</button>'
+      + '<button type="button" class="btn mini own-preset-del">Удалить</button></div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">'
+      + '<input class="own-preset-name" maxlength="60" placeholder="Название, например «Рыжик 48 fps»" style="flex:1;min-width:180px">'
+      + '<button type="button" class="btn mini own-preset-save">Сохранить текущие</button></div>'
+      + '<p class="hint" style="margin:6px 0 0">Пресет запоминает всё в этой панели: модели, LoRA и их силу, шаги, сэмплер, планировщик' + (mode === 'long' || mode === 'clip' ? '' : ' и shift') + '.</p>';
+    content.prepend(box);
+    const pick = $('.own-preset-pick', box), nameIn = $('.own-preset-name', box);
+    const presetUrl = '/api/own/presets?mode=' + encodeURIComponent(mode);
+    const fill = names => {
+      pick.replaceChildren(...(names.length ? names.map(n => new Option(n, n)) : [new Option('Пресетов пока нет', '')]));
+      pick.disabled = $('.own-preset-apply', box).disabled = $('.own-preset-del', box).disabled = !names.length;
+    };
+    const call = async body => { const r = await postJSON(presetUrl, body); fill(r.names); return r; };
+    panel.addEventListener('toggle', () => { if (panel.open) fetch(presetUrl).then(r => r.json()).then(r => fill(r.names)).catch(() => {}); });
+    $('.own-preset-save', box).onclick = async () => {
+      const name = nameIn.value.trim(); if (!name) { nameIn.focus(); return; }
+      try { await call({ action: 'save', name }); pick.value = name; nameIn.value = ''; toast(`Пресет «${name}» сохранён`); } catch (e) { toast(e.message); }
+    };
+    $('.own-preset-apply', box).onclick = async () => {
+      if (!pick.value) return;
+      try {
+        await call({ action: 'apply', name: pick.value }); const chosen = pick.value;
+        toast(`Пресет «${chosen}» применён`);
+        panel.open = false; setTimeout(() => { panel.open = true; }, 0);   // the panel reads the settings again
+      } catch (e) { toast(e.message); }
+    };
+    $('.own-preset-del', box).onclick = async () => {
+      if (!pick.value) return; const name = pick.value;
+      try { await call({ action: 'delete', name }); toast(`Пресет «${name}» удалён`); } catch (e) { toast(e.message); }
+    };
+  }
   const read = async (suffix = '') => {
     const response = await fetch(url + suffix);
     if (!response.ok) throw new Error(await response.text());
@@ -5302,7 +5418,7 @@ function studioSettingsPanel(mode, onSteps) {
       $$('.studio-models, .studio-loras, .studio-presets', content).forEach(group => group.replaceChildren());
       data.models.forEach(model => $(model.role.endsWith('_lora') || model.role === 'action_dmad' ? '.studio-loras' : '.studio-models', content).append(fileRow(model)));
       const titles = { main: 'Основной проход', pika: 'С Pika', draft: 'Черновик', quality: 'Без Pika', loras: 'Сила LoRA' };
-      const labels = { steps: 'Шаги', split: 'Шаг перехода ко второму проходу', strength: 'Сила LoRA', sampler: 'Сэмплер', scheduler: 'Планировщик' };
+      const labels = { steps: 'Шаги', split: 'Шаг перехода ко второму проходу', strength: 'Сила LoRA', sampler: 'Сэмплер', scheduler: 'Планировщик', shift: 'Shift видео', shift_audio: 'Shift звука' };
       data.models.forEach(model => { labels[model.role + '_strength'] = model.title; });
       const options = { sampler: data.samplers, scheduler: data.schedulers };
       for (const [preset, defaults] of Object.entries(data.presets)) {
@@ -5322,9 +5438,9 @@ function studioSettingsPanel(mode, onSteps) {
             [...new Set([...options[key], ...(current ? [current] : [])])].forEach(value => control.append(new Option(value, value)));
           } else {
             control.type = 'number';
-            const steps = key === 'steps' || key === 'split';
-            control.min = steps ? 1 : -10;
-            control.max = steps ? 100 : 10;
+            const steps = key === 'steps' || key === 'split', shift = key === 'shift' || key === 'shift_audio';
+            control.min = steps ? 1 : shift ? 0.1 : -10;
+            control.max = steps ? 100 : shift ? 30 : 10;
             control.step = steps ? 1 : 'any';
             control.placeholder = fallback == null ? 'По графу' : String(fallback);
           }
@@ -5909,7 +6025,7 @@ $('.nav[data-view="models"]').addEventListener('click', async () => {
 });
 
 /* ---------- LIBRARY ---------- */
-const MODE_NAME = { accelerated: 'Ускоренная генерация', td: '3D-модель', rh: 'Облако RunningHub', frame: 'Кадр из видео', montage: 'Монтаж', icons: '2D Game Animation', tgsticker: 'Стикер Telegram', custom: 'Свой workflow', video: 'Видео', lipsync: 'Lipsync', refs: 'Референсы', actor: 'Актёрская игра', swap: 'Замена персонажа', action: 'Экшн', long: 'Видеостудия', krea: 'Изображение по тексту', qwen: 'Правка изображения', upscale: 'Увеличение', relayvsr: 'Увеличение' };
+const MODE_NAME = { accelerated: 'Ускоренная генерация', td: '3D-модель', rh: 'Облако RunningHub', frame: 'Кадр из видео', montage: 'Монтаж', icons: '2D Game Animation', tgsticker: 'Стикер Telegram', custom: 'Свой workflow', video: 'Видео', lipsync: 'Lipsync', refs: 'Референсы', actor: 'Актёрская игра', swap: 'Замена персонажа', action: 'Экшн', long: 'Видеостудия', import: 'Из папки', krea: 'Изображение по тексту', qwen: 'Правка изображения', upscale: 'Увеличение', relayvsr: 'Увеличение' };
 const LIB = [];
 let libraryLoaded = !API;
 const IMG_PANELS = [];  // refresh functions of the picture result windows
@@ -5951,6 +6067,57 @@ $('#repBtn').onclick = async () => {
   } catch (e) { toast('Не удалось собрать отчёт: ' + e.message); }
   b.disabled = false;
 };
+/* ---------- Библиотека → Папки: other folders shown in the Library ---------- */
+async function reloadLib() {
+  try { const items = await (await fetch('/api/library')).json(); LIB.length = 0; items.forEach(it => LIB.push(normItem(it))); renderLib(); } catch (_) {}
+}
+async function libFoldersDialog() {
+  const m = document.createElement('div'); m.className = 'modal'; m.style.zIndex = 90; document.body.append(m);
+  let data = { folders: [], suggest: [] }, busy = false;
+  const call = async body => {
+    busy = true; draw();
+    try {
+      const r = body ? await postJSON('/api/library/folders', body) : await (await fetch('/api/library/folders')).json();
+      data = r; if (r.added) { toast(`Добавлено в Библиотеку: ${r.added}`); await reloadLib(); }
+      else if (body?.rescan || body?.add) toast('Новых файлов нет');
+    } catch (err) { toast(err.message); }
+    busy = false; draw();
+  };
+  const row = (f, add) => `<div style="display:flex;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line-2)">
+      <span style="flex:1;word-break:break-all;font-size:13px">${add ? '' : (f.exists ? '📁' : '⚠️')} ${esc(add ? f : f.path)}${add ? '' : ` <span style="opacity:.6">· файлов: ${f.count}</span>`}</span>
+      ${add ? `<button class="btn mini pri" data-add="${esc(f)}" type="button">Добавить</button>`
+            : `<button class="btn mini" data-rm="${esc(f.path)}" type="button">Убрать</button>`}</div>`;
+  const draw = () => {
+    m.innerHTML = `<div class="box" style="padding:22px;max-width:620px;width:92vw">
+      <h3 style="margin:0 0 6px">Папки в Библиотеке</h3>
+      <p style="margin:0 0 12px;font-size:13px;opacity:.75;line-height:1.5">Видео и картинки из этих папок (и их подпапок) видны в Библиотеке с меткой «Из папки». Новые файлы появляются при каждом запуске или по кнопке «Обновить». Удаление такой записи только скрывает её — сам файл на диске остаётся.</p>
+      ${data.folders.length ? data.folders.map(f => row(f)).join('') : '<div style="opacity:.6;font-size:13px;padding:6px 0">Пока ни одной папки</div>'}
+      ${data.suggest?.length ? `<div style="margin-top:14px;font-weight:600;font-size:13px">Рядом в output ComfyUI</div>${data.suggest.map(f => row(f, true)).join('')}` : ''}
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap">
+        <button class="btn" data-lpick type="button" ${busy ? 'disabled' : ''}>Добавить папку…</button>
+        <button class="btn" data-rescan type="button" ${busy || !data.folders.length ? 'disabled' : ''}>${busy ? 'Ищу файлы…' : 'Обновить'}</button>
+        <button class="btn pri" data-close type="button">Готово</button></div></div>`;
+  };
+  const close = () => { document.removeEventListener('keydown', key, true); m.remove(); };
+  const key = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onclick = async e => {
+    if (busy) return;
+    const t = e.target;
+    if (t === m || t.closest('[data-close]')) return close();
+    if (t.closest('[data-rescan]')) return call({ rescan: true });
+    const a = t.closest('[data-add]'); if (a) return call({ add: a.dataset.add });
+    const r = t.closest('[data-rm]');
+    if (r) { if (await askYes('Убрать папку из Библиотеки?\nЕё файлы пропадут из списка, но останутся на диске.', 'Убрать')) { await call({ remove: r.dataset.rm, drop_items: true }); reloadLib(); } return; }
+    if (t.closest('[data-lpick]')) {
+      const p = window.pywebview?.api?.pick_folder ? await window.pywebview.api.pick_folder(data.suggest?.[0] || '') : prompt('Путь к папке с видео:');
+      if (p) call({ add: p });
+    }
+  };
+  draw(); call(null);
+}
+$('#libFolders').onclick = libFoldersDialog;
+
 function askYes(text, yes = 'Да') {
   return new Promise(res => {
     const m = document.createElement('div'); m.className = 'modal'; m.style.zIndex = 90; document.body.append(m);
@@ -5982,11 +6149,18 @@ function doneBanner(text, sub) {
 // The interface scale (A− / A+) is a CSS zoom: mouse positions are in screen pixels, the ribbons are in CSS pixels. This is how many screen pixels one CSS pixel of an element is now.
 const zs = el => { const w = el && el.offsetWidth, r = el && el.getBoundingClientRect(); return w && r.width ? r.width / w : 1; };
 function toast(msg) {
-  noteMsg(msg);
-  const t = $('#toast'); t.textContent = msg; t.classList.add('on');
-  const long = String(msg).length > 120;   // an explained error: stays longer, a click closes it
+  msg = String(msg); noteMsg(msg);
+  const t = $('#toast'), now = performance.now();
+  // A message that comes right after the previous one goes UNDER it instead of replacing it: at the end of a job
+  // «Промт записан → …» and «Готово: … в Библиотеке» arrive a few milliseconds apart and the first was never seen.
+  const stack = t.classList.contains('on') && t._msgs && now - (t._at || 0) < 4000;
+  t._msgs = stack ? t._msgs.filter(x => x !== msg).slice(-2).concat(msg) : [msg];
+  t._at = now;
+  const all = t._msgs.join('\n');
+  t.textContent = all; t.classList.add('on');
+  const long = all.length > 120;   // an explained error: stays longer, a click closes it
   t.classList.toggle('long', long); t.onclick = long ? () => t.classList.remove('on') : null;
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), Math.min(30000, Math.max(2600, String(msg).length * 70)));
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), Math.min(30000, Math.max(2600, all.length * 70)));
 }
 function fmtDate(d) {
   const now = new Date(), hm = d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
@@ -6119,6 +6293,7 @@ function qHandle(m) {
     if (m.td && libFilter === 'td' && $('#view-library').classList.contains('active')) renderLib();
     if (j.mode === 'upscale' && j.itemId && $('#view-queue').classList.contains('active') && $('#viewer').hidden) setTimeout(() => openViewer(j.itemId), 400);  // show before/after at once
     if (j.detached) toast(`Готово: ${MODE_NAME[j.mode] || 'видео'} — оно в Библиотеке`);
+  } else if (m.type === 'ffprog') { j.state = 'running'; j.ffText = m.text; j.ffPct = m.pct || 0; j.t0 = j.t0 || performance.now();   // «До 4K»: ffmpeg after ComfyUI
   } else if (m.type === 'error') { j.state = 'error'; j.msg = m.message; if (j.detached) toast('Задание не получилось: ' + m.message); if (j.tag && !j.tagDone) { j.tagDone = true; j.tag.fail?.(m.message); } }
   else if (m.type === 'interrupted') { j.state = 'stopped'; if (j.tag && !j.tagDone) { j.tagDone = true; j.tag.stop?.(); } }
   qRender();
@@ -6127,6 +6302,7 @@ const QBASE = { queued: .02, load: .05, encode: .12, sample: .15, upscale: .67, 
 /* what the user should see about a job: how far it is, and whether it is alive (green), quiet (yellow) or probably stuck (red) */
 function jobView(j) {
   const now = performance.now();
+  if (j.state === 'running' && j.ffText) return { p: Math.min(.995, .9 + (j.ffPct || 0) / 1000), lvl: 'ok', label: '4K', txt: j.ffText };
   if (j.state === 'queued') {
     const n = QUEUE.filter(x => x.state === 'queued' || x.state === 'running').indexOf(j);
     return { p: 0, lvl: 'ok', label: 'В очереди', txt: n > 0 ? `Ждёт своей очереди: впереди ${n} ${n === 1 ? 'задание' : 'задания(й)'}` : 'Ждёт, пока освободится ComfyUI' };
@@ -6497,13 +6673,15 @@ function renderLib() {
   for (const [id, name] of projects) projectSelect.append(new Option(name || 'Проект Видеостудии', id));
   projectSelect.value = libProject;
   renderLibraryFolder();
-  const items = LIB.filter(libMatch);
+  const found = LIB.filter(libMatch);   // the program's own results first, files from the added folders after them (newest first)
+  const items = found.filter(it => !it.imported).concat(found.filter(it => it.imported).sort((x, y) => y.date - x.date));
+  const firstImp = items.findIndex(it => it.imported);
   const lib = $('#lib');
   const workflowRevision = ++workflowLibraryRevision;
   $$('[data-model-url]', lib).forEach(el => modelPreviewObserver.unobserve(el));
   const separate = libFilter === 'td' || libFilter === 'voicelab';
   lib.classList.toggle('selecting', selecting);
-  lib.innerHTML = items.length ? items.map(it => `
+  lib.innerHTML = items.length ? items.map((it, i) => (i === firstImp && i > 0 ? '<div class="lib-sep" style="grid-column:1/-1;display:flex;align-items:center;gap:10px;margin:14px 0 4px;font-weight:600;color:var(--muted)">📂 Из других папок<span style="flex:1;height:1px;background:var(--line-2)"></span></div>' : '') + `
     <div class="li${selected.has(it.id) ? ' sel' : ''}" data-id="${it.id}">
       <div class="li-th" data-act="open">
         ${it.missing ? '<div class="li-gone">файл не найден<small>видео удалили с диска</small></div>'
@@ -8621,6 +8799,26 @@ function makeRefMode(cfg) {
         pv.style.margin = '0'; pv.lastChild.textContent = ' Показывать, как получается, во время расчёта';
         const pvRow = mk('row', ''); pvRow.append(pv);
         colR.append(accRow, pvRow);
+        if (!cfg.rh && !cfg.kind) {   // «Плавность» and «×2» for every good-quality scene (the same as in Image-to-Video); remembered for all projects
+          let P = {}; try { P = JSON.parse(localStorage.getItem('h3-studio-post') || '{}') || {}; } catch {}
+          root._post = { smooth: ['', 'x2', '60'].includes(P.smooth) ? P.smooth : '', up: !!P.up, det: Number.isFinite(+P.det) ? Math.min(100, Math.max(0, +P.det)) : 70 };
+          const pr = mk('row', '<div class="row-l">Плавность и ×2</div>');
+          pr.insertAdjacentHTML('beforeend', `<div class="seg st-sm" style="display:inline-grid;grid-template-columns:auto auto auto;margin:0;width:auto">${[['', '24 fps'], ['x2', '48 fps'], ['60', '60 fps']].map(([v, t]) => `<button type="button" data-sm="${v}" style="padding:5px 12px;font-size:12.5px">${t}</button>`).join('')}</div>`
+            + `<label class="hint" style="display:flex;gap:8px;align-items:center;margin:8px 0 0;cursor:pointer"><input type="checkbox" class="st-up"> Увеличить ×2 (RelayVSR) в том же задании</label>`
+            + `<label class="hint st-4kl" style="display:flex;gap:8px;align-items:center;margin:6px 0 0;cursor:pointer"><input type="checkbox" class="st-4k"> и сразу до 4K (3840 по длинной стороне)</label>`
+            + `<label class="hint st-det" style="display:block;margin-top:6px">Детали: <b class="st-detv"></b>%<input type="range" class="st-detr" min="0" max="100" step="5" style="width:100%"></label>`
+            + `<div class="hint st-posth" style="font-size:12px;margin-top:4px">Делается для каждой сцены в «Хорошем качестве» (не в черновике и не в пробе). «Собрать весь ролик» склеит их как обычно.</div>`);
+          const save = () => { try { localStorage.setItem('h3-studio-post', JSON.stringify(root._post)); } catch {} };
+          const paint = () => { const p = root._post; $$('.st-sm button', pr).forEach(b => b.classList.toggle('on', b.dataset.sm === p.smooth)); $('.st-up', pr).checked = p.up; $('.st-det', pr).hidden = !p.up; $('.st-detr', pr).value = p.det; $('.st-detv', pr).textContent = p.det;
+            $('.st-detr', pr).style.setProperty('--p', p.det + '%'); $('.st-4kl', pr).hidden = !p.up; $('.st-4k', pr).checked = !!p.k4;
+            const lim = p.smooth === '60' ? '6' : p.smooth ? '8' : '17'; $('.st-posth', pr).textContent = 'Делается для каждой сцены в «Хорошем качестве» (не в черновике и не в пробе). «Собрать весь ролик» склеит их как обычно.' + (p.up ? ` С ×2 при 736×1280 сцена — до ~${lim} с: длиннее не влезет в память.` : ''); };
+          pr.addEventListener('click', e => { const b = e.target.closest('.st-sm button'); if (!b) return; root._post.smooth = b.dataset.sm; save(); paint(); });
+          pr.addEventListener('change', e => {
+            if (e.target.classList.contains('st-up')) { root._post.up = e.target.checked; save(); paint(); }
+            if (e.target.classList.contains('st-4k')) { root._post.k4 = e.target.checked; save(); } });
+          pr.addEventListener('input', e => { if (e.target.classList.contains('st-detr')) { root._post.det = +e.target.value; $('.st-detv', pr).textContent = e.target.value; e.target.style.setProperty('--p', e.target.value + '%'); save(); } });
+          colR.append(pr); paint();
+        }
       }
       if (!cfg.rh) {   // chosen before the start: it holds for every scene of the video
         const naRow = mk('row', '<div class="row-l">Смена плана</div>'), na = document.createElement('label'); na.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:12.5px;cursor:pointer';
@@ -9863,6 +10061,7 @@ function makeRefMode(cfg) {
     root._setStudioSteps = values => { Object.assign(studioSteps, values); onScenes(); };
   }
   const prev = previewPanel($('.rm-preview', root), S, {
+    noBatch: !!cfg.scenes,   // own build: no «Пакет» in the scene studios
     assist: (!cfg.scenes && !cfg.rh && ['refs', 'actor', 'action', 'swap'].includes(cfg.mode) ? { target: cfg.mode, field: () => RM[cfg.mode].prompt(), dur: () => S.dur, extra: () => audioReferencePromptNote(root) } : null),
     singleScene: () => cfg.scenes && root._mode === 'parts' && root._chainPart == null,
     cloud: !!cfg.rh,
@@ -9964,6 +10163,7 @@ function makeRefMode(cfg) {
         }
         if (cfg.scenes && root._mode !== 'parts') { fd.append('run', root._run); if (root._q === 'draft') fd.append('draft', '1'); if (noPika()) fd.append('accel', 'old'); }
         if (cfg.scenes && cfg.kind) { fd.append('kind', cfg.kind); fd.delete('draft'); fd.delete('accel'); fd.append('apika', root._apika?.() ? '1' : '0'); fd.append('amodel', S.amodel || 'sing'); loraForm(S, fd); }
+        if (cfg.scenes && !cfg.rh && !cfg.kind && root._post) { if (root._post.smooth) fd.append('smooth', root._post.smooth); if (root._post.up) { fd.append('upscale', 'relay'); fd.append('up_detail', String(root._post.det / 100)); if (root._post.k4) fd.append('to4k', '1'); } }
         if (cfg.scenes) {
           if (cfg.clip && !cfg.rh) loraForm(S, fd);
           const cards = $$('.sc', root), index = root._lastTag?.k;
@@ -10006,6 +10206,7 @@ function makeRefMode(cfg) {
           if (cfg.clip && !cfg.rh && index != null && !root._lastTag.test) fd.append('quiet', cards[index]._tags?.has('sing') ? '0' : '1');
         }
         else { loraForm(S, fd); if (cfg.mode === 'action') fd.append('preview', S.preview === false ? '0' : '1'); }
+        if (!cfg.rh && !cfg.scenes && root._post) { if (root._post.smooth) fd.append('smooth', root._post.smooth); if (root._post.up) { fd.append('upscale', 'relay'); fd.append('up_detail', String(root._post.det / 100)); if (root._post.k4) fd.append('to4k', '1'); } }
         if (cfg.rh && cfg.scenes && !cfg.kind) { fd.append('apika', $('.lm-acc .on', root)?.dataset.x === 'old' ? '0' : '1'); fd.append('amodel', 'sing'); fd.append('card', cfg.rhCard); loraForm(S, fd); }
         seedForm(S, fd);
         if (cfg.rh) { fd.append('rh_accel', S.rhAccel ? '1' : '0'); fd.append('steps', S.steps); fd.append('wf', rhWf(cfg.rhCard)); fd.append('instance', RHC.instance); }
@@ -10122,6 +10323,34 @@ function makeRefMode(cfg) {
     },
   });
   root._upd = upd;
+  if (!cfg.rh && !cfg.scenes && $('.rm-params', root)) {   // «Плавность» and «×2» after generation (as in Image-to-Video); remembered per page
+    const pk = 'h3-post-' + cfg.mode; let P = {}; try { P = JSON.parse(localStorage.getItem(pk) || '{}') || {}; } catch {}
+    root._post = { smooth: ['', 'x2', '60'].includes(P.smooth) ? P.smooth : '', up: !!P.up, det: Number.isFinite(+P.det) ? Math.min(100, Math.max(0, +P.det)) : 70 };
+    const pr = document.createElement('div'); pr.className = 'row rm-post';
+    pr.innerHTML = '<div class="row-l">Плавность (fps)</div>'
+      + `<div class="seg rm-sm" style="grid-template-columns:1fr 1fr 1fr">${[['', '24 fps', 'как делает модель'], ['x2', '48 fps', 'RIFE ×2 · плавно'], ['60', '60 fps', 'RIFE · дольше']].map(([v, t, sm]) => `<button type="button" data-sm="${v}">${t}<small>${sm}</small></button>`).join('')}</div>`
+      + `<label class="cw-chk" style="margin-top:10px;cursor:pointer"><input type="checkbox" class="rm-up"> <span><b>Увеличить ×2 (RelayVSR)</b> — сразу в том же задании <small class="rm-upres" style="color:var(--muted)"></small></span></label>`
+      + `<label class="cw-chk rm-4kl" style="margin-top:8px;cursor:pointer"><input type="checkbox" class="rm-4k"> <span><b>и сразу до 4K</b> — 3840 по длинной стороне</span></label>`
+      + `<label class="rm-det" style="display:block;font-size:13px;margin-top:8px"><b>Детали: <span class="rm-detv"></span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" class="rm-detr" min="0" max="100" step="5" style="width:100%"></label>`
+      + '<div class="hint rm-posth" style="margin-top:6px"></div>';
+    const save = () => { try { localStorage.setItem(pk, JSON.stringify(root._post)); } catch {} };
+    const paint = () => {
+      const p = root._post, [w, h] = S.cw && S.ch ? [r32(+S.cw), r32(+S.ch)] : resFor(S.aspect, S.q), k = p.smooth === '60' ? 2.5 : p.smooth ? 2 : 1, maxS = Math.floor(16 * 1376 * 768 / (w * h * k));
+      $$('.rm-sm button', pr).forEach(b => b.classList.toggle('on', b.dataset.sm === p.smooth));
+      $('.rm-up', pr).checked = p.up; $('.rm-det', pr).hidden = !p.up; $('.rm-detr', pr).value = p.det; $('.rm-detv', pr).textContent = p.det;
+      $('.rm-detr', pr).style.setProperty('--p', p.det + '%'); $('.rm-4kl', pr).hidden = !p.up; $('.rm-4k', pr).checked = !!p.k4;
+      $('.rm-upres', pr).textContent = `· ${w * 2}×${h * 2}`;
+      $('.rm-posth', pr).innerHTML = (p.smooth ? 'Промежуточные кадры дорисует RIFE, скорость движения та же. ' : 'Модель делает 24 кадра в секунду. ')
+        + (p.up ? (S.dur > maxS ? `<b style="color:var(--pink)">С ×2 при ${w}×${h}${k > 1 ? ' и ' + (k === 2 ? 48 : 60) + ' fps' : ''} ролик может быть до ${maxS} с.</b> Сократите длительность${k > 1 ? ' или выберите 24 fps' : ''}.` : `С ×2 ролик до ${maxS} с при этом размере.`) : '');
+    };
+    pr.addEventListener('click', e => { const b = e.target.closest('.rm-sm button'); if (!b) return; root._post.smooth = b.dataset.sm; save(); paint(); });
+    pr.addEventListener('change', e => {
+      if (e.target.classList.contains('rm-up')) { root._post.up = e.target.checked; save(); paint(); }
+      if (e.target.classList.contains('rm-4k')) { root._post.k4 = e.target.checked; save(); } });
+    pr.addEventListener('input', e => { if (e.target.classList.contains('rm-detr')) { root._post.det = +e.target.value; $('.rm-detv', pr).textContent = e.target.value; e.target.style.setProperty('--p', e.target.value + '%'); save(); } });
+    $('.rm-params', root).append(pr); paint();
+    $('.rm-params', root).addEventListener('click', () => setTimeout(paint, 0)); $('.rm-params', root).addEventListener('input', () => setTimeout(paint, 0));   // the size and length change the ×2 limit
+  }
   $$('.rm-prompt', root).forEach(attachRu);
   if (cfg.swap) {
     S.sound = 'original'; S.smallRef = true;
@@ -14031,6 +14260,7 @@ async function openUpscale(it, file) {   // `file`: any file of the user (not fr
   const have = (st.modes || []).includes('upscale') && !(st.models || []).some(m => m.role.startsWith('seedvr') && !m.have);
   const haveRelay = (st.modes || []).includes('relayvsr') && !(st.models || []).some(m => m.role.startsWith('relayvsr') && !m.have);
   let dlHave = true, dlInfo = {}; try { const dc = await (await fetch('/api/dlss_check')).json(); dlHave = it.kind === 'image' ? dc.image : dc.video; dlInfo = dc; } catch {}
+  let rf = { rife: true, vhs: true }; if (it.kind !== 'image') try { rf = await (await fetch('/api/rife_check')).json(); } catch {}
   const relayOld = comfyOld(st.comfy_version), gbV = st.vram_total ? st.vram_total / 1073741824 : 0;   // an old ComfyUI has no RelayVSR node; 8 GB is the edge for SeedVR2
   let m = $('#upMenu');
   if (!m) { m = document.createElement('div'); m.className = 'modal'; m.id = 'upMenu'; document.body.append(m); }
@@ -14044,16 +14274,26 @@ async function openUpscale(it, file) {   // `file`: any file of the user (not fr
       ? `<div class="note"><span>Изображение станет крупнее и чётче (с деталями). Это занимает от десятков секунд до нескольких минут. Задание пойдёт в очередь, а готовое изображение появится в Библиотеке отдельным файлом, исходная останется.</span></div>`
       : `<div class="note"><span>Видео станет крупнее и чётче, звук останется прежним. Это долго: от нескольких минут до часа на видео. Задание пойдёт в очередь, вы можете заниматься другим, а готовое видео появится в Библиотеке отдельным файлом. Если ждать не хочется — просто закройте это окно.</span></div>`)
     + (it.kind !== 'image' && gbV && gbV <= 8.5 ? `<div class="note warn" style="margin-top:10px"><span><b>У вас ${Math.round(gbV)} ГБ видеопамяти.</b> Для увеличения это на пределе: «в 2 раза» (SeedVR2) на таком объёме часто не помещается. Выбирайте <b>«в 1,5 раза»</b> или быстрый вариант, а видео берите короче и меньше. Закройте остальные программы, которым нужна видеокарта.</span></div>` : '')
-    + `<div class="up-tabs">${it.kind === 'image' ? '' : '<button type="button" class="up-t" data-t="relay"><b>⚡ Быстро</b><small>RelayVSR · в 2 раза</small></button>'}<button type="button" class="up-t" data-t="seed"><b>✨ Качественно</b><small>SeedVR2 · долго</small></button><button type="button" class="up-t" data-t="dlss"><b>🕹️ DLSS 5</b><small>реализм лица и света</small></button></div>`
+    + `<div class="up-tabs">${it.kind === 'image' ? '' : '<button type="button" class="up-t" data-t="relay"><b>⚡ Быстро</b><small>RelayVSR · в 2 раза</small></button>'}<button type="button" class="up-t" data-t="seed"><b>✨ Качественно</b><small>SeedVR2 · долго</small></button><button type="button" class="up-t" data-t="dlss"><b>🕹️ DLSS 5</b><small>реализм лица и света</small></button>${it.kind === 'image' ? '' : '<button type="button" class="up-t" data-t="rife"><b>🎞️ Плавность</b><small>RIFE · 48 / 60 fps</small></button>'}</div>`
     + (it.kind === 'image' ? '' : (() => {   // fast (RelayVSR) pane
       const relayT = (w && h ? (w * 2) * (h * 2) / 1048576 / 4 : 0.9) * Math.round(secs * 24) * 0.7;   // seconds; an estimate for an RTX 4060 Ti (the author's 5090 is ~3.5x faster)
-      const tooBig = w && h && w * h * secs > 16 * 1376 * 768;
+      const tooBig = w && h && w * h * secs * (it.fps || 24) / 24 > 16 * 1376 * 768;
       return `<div class="up-p" data-p="relay"><div style="margin-top:14px"><div style="font-weight:800;font-size:15px;margin-bottom:4px">⚡ Быстро — RelayVSR, в 2 раза${w ? ` · ${w * 2}×${h * 2}` : ''}</div>`
         + `<div class="hint" style="margin-bottom:8px">Примерно ${fmtTime(relayT)} на RTX 4060 Ti (оценка). Видео не длиннее ~15 с при 1376×768: оно целиком грузится в память.${tooBig ? ' <b style="color:var(--pink)">Это видео для быстрого варианта слишком большое.</b>' : ''}${relayOld ? ` <b style="color:var(--pink)">Нужен ComfyUI 0.45.0 или новее (у вас ${esc(st.comfy_version || '?')}): обновите его в Настройках, блок «Движок».</b>` : ''}</div>`
-        + (haveRelay ? `<label style="display:block;font-size:13px;margin-bottom:8px"><b>Детали: <span id="upDetailV">70</span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" id="upDetail" min="0" max="100" step="5" value="70" style="width:100%"></label><button class="btn pri up-s" data-e="relay" data-k="2" type="button"${tooBig || relayOld ? ' disabled' : ''}>Увеличить быстро</button>`
+        + (haveRelay ? `<label style="display:block;font-size:13px;margin-bottom:8px"><b>Детали: <span id="upDetailV">70</span>%</b> <span class="hint">меньше — мягче, без пересвета лиц; больше — чётче</span><input type="range" id="upDetail" min="0" max="100" step="5" value="70" style="width:100%;--p:70%"></label><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn pri up-s" data-e="relay" data-k="2" type="button"${tooBig || relayOld ? ' disabled' : ''}>Увеличить быстро</button><button class="btn up-s" data-e="relay" data-k="2" data-k4="1" type="button" title="RelayVSR ×2, затем ffmpeg масштабирует до 3840 по длинной стороне"${tooBig || relayOld ? ' disabled' : ''}>До 4K${w ? ` · ${w >= h ? '3840×' + Math.round(3840 * h / w / 2) * 2 : Math.round(3840 * w / h / 2) * 2 + '×3840'}` : ''}</button></div>`
           : `<div class="hint" style="margin-bottom:8px">Нужна модель RelayVSR (около 5,3 ГБ).${st.engine === 'managed' ? '' : ' В своём ComfyUI положите relayvsr_x2_lightx2v_int8_convrot в diffusion_models и relayvsr_flash_vae_x2_fp32 в vae.'}</div>`
             + (st.engine === 'managed' ? '<button class="btn pri" data-dl="relayvsr" type="button">Скачать модель</button>' : '')) + '</div>'
         + '</div>';
+    })())
+    + (it.kind === 'image' ? '' : (() => {   // «Плавность»: RIFE in-between frames (ComfyUI-Frame-Interpolation)
+      const fps0 = it.fps || 24, frames = Math.round(secs * fps0), mp = w && h ? w * h / 1048576 : 0.9;
+      const tEst = mul => fmtTime(Math.max(10, frames * (mul - 1) * mp * 0.09));   // seconds; a rough guess for an RTX 4060 Ti class card, not measured
+      const can60 = Math.abs(fps0 - 24) < 0.6 || Math.abs(fps0 - 30) < 0.6;
+      const btn = (k, name, sub, mul, off) => `<button class="btn up-s${k === 'x2' ? ' pri' : ''}" data-e="rife" data-k="${k}" type="button"${off ? ' disabled' : ''}>${name}<small style="display:block;opacity:.8">${sub} · примерно ${tEst(mul)}</small></button>`;
+      return `<div class="up-p" data-p="rife" hidden><div style="margin-top:14px"><div style="font-weight:800;font-size:15px;margin-bottom:4px">🎞️ Плавность — промежуточные кадры (RIFE)</div>`
+        + `<div class="hint" style="margin-bottom:10px">Между кадрами дорисовываются новые: движение (волосы, одежда, повороты камеры) становится плавнее, длина и звук не меняются. Лучше делать <b>до</b> увеличения: на маленьком видео это быстрее и требует меньше памяти.${it.fps ? ` <b>У этого видео уже ${it.fps} fps.</b>` : ''}</div>`
+        + (rf.rife ? '' : `<div class="note warn" style="margin-bottom:10px"><span><b>В вашем ComfyUI нет узла RIFE.</b> Установите <b>ComfyUI-Frame-Interpolation</b> через ComfyUI-Manager (поиск «Frame Interpolation») или <code>git clone https://github.com/Fannovel16/ComfyUI-Frame-Interpolation</code> в папку <code>custom_nodes</code>, затем запустите его <code>install.py</code> Python'ом ComfyUI и перезапустите ComfyUI. Модель (около 20 МБ) скачается сама.</span></div>`)
+        + `<div style="display:grid;gap:10px">${btn('x2', `×2 — ${fps0 * 2} fps`, 'самое чистое движение', 2, !rf.rife || (it.fps && it.fps >= 48))}${btn('60', '60 fps', rf.vhs ? (Math.abs(fps0 - 24) < 0.6 ? 'кадров в 5 раз больше, потом каждый второй: дольше' : 'в 2 раза') : 'нужен ещё узел VideoHelperSuite', Math.abs(fps0 - 24) < 0.6 ? 5 : 2, !rf.rife || !rf.vhs || !can60 || fps0 >= 59)}</div></div></div>`;
     })())
     + (() => {   // DLSS 5 mini editor (unofficial node of the user's own ComfyUI)
       const sel = (id, name, lst, d) => `<div class="dl-f"><label for="${id}">${name}</label><select id="${id}" class="dl-in">${lst.map(x => `<option${x === d ? ' selected' : ''}>${x}</option>`).join('')}</select></div>`;
@@ -14086,7 +14326,7 @@ async function openUpscale(it, file) {   // `file`: any file of the user (not fr
   const pane = t => { m.querySelectorAll('.up-p').forEach(x => x.hidden = x.dataset.p !== t); m.querySelectorAll('.up-t').forEach(x => x.classList.toggle('on', x.dataset.t === t)); };
   pane(it.kind !== 'image' ? 'relay' : 'seed');
   dlssSteps(m, dlInfo, it.kind, ok => { const b = $('.up-s[data-e=dlss]', m); if (b) b.disabled = !ok; });
-  m.oninput = e => { if (e.target.id === 'upDetail') $('#upDetailV', m).textContent = e.target.value; if (e.target.id === 'upSharp') $('#upSharpV', m).textContent = e.target.value; const dv = $('#' + e.target.id + 'V', m); if (dv && e.target.id.startsWith('dl')) dv.textContent = e.target.value; if (e.target.classList.contains('dl-r')) e.target.style.setProperty('--p', (e.target.value - e.target.min) / (e.target.max - e.target.min) * 100 + '%'); };
+  m.oninput = e => { if (e.target.id === 'upDetail') { $('#upDetailV', m).textContent = e.target.value; e.target.style.setProperty('--p', e.target.value + '%'); } if (e.target.id === 'upSharp') $('#upSharpV', m).textContent = e.target.value; const dv = $('#' + e.target.id + 'V', m); if (dv && e.target.id.startsWith('dl')) dv.textContent = e.target.value; if (e.target.classList.contains('dl-r')) e.target.style.setProperty('--p', (e.target.value - e.target.min) / (e.target.max - e.target.min) * 100 + '%'); };
   m.onclick = async e => {
     if (e.target === m || e.target.closest('[data-x]')) { m.hidden = true; return; }
     const tb = e.target.closest('.up-t'); if (tb) { pane(tb.dataset.t); return; }
@@ -14110,13 +14350,13 @@ async function openUpscale(it, file) {   // `file`: any file of the user (not fr
       let r;
       if (file) {
         const fd = new FormData(); if (dlss) fd.append('dlss', JSON.stringify(dlss)); fd.append('scale', b.dataset.k); fd.append('method', b.dataset.m || ''); fd.append('engine', b.dataset.e || '');
-        fd.append('detail', detail); fd.append('sharp', sharp);
+        fd.append('detail', detail); fd.append('sharp', sharp); if (b.dataset.k4) fd.append('to4k', '1');
         fd.append('res', it.res || ''); fd.append('len', it.len || 0); fd.append('file', file);
         const resp = await fetch('/api/upscale_file', { method: 'POST', body: fd }); const txt = await resp.text();
         let j; try { j = JSON.parse(txt); } catch { j = { error: txt }; }
         if (!resp.ok) throw new Error(j.error || txt || resp.statusText);
         r = j;
-      } else r = await postJSON('/api/upscale', { id: it.id, scale: b.dataset.k, method: b.dataset.m || '', engine: b.dataset.e || '', detail, sharp, dlss });
+      } else r = await postJSON('/api/upscale', { id: it.id, scale: b.dataset.k, method: b.dataset.m || '', engine: b.dataset.e || '', detail, sharp, dlss, to4k: b.dataset.k4 ? 1 : 0 });
       qAdd(r.prompt_id, 'upscale', it.prompt || 'Увеличение');
       m.hidden = true; closeViewer(); toast(`Задание в очереди: готовое ${it.kind === 'image' ? 'изображение' : 'видео'} появится в Библиотеке`); goTo('queue');
     } catch (err) { toast(err.message); }
@@ -15098,6 +15338,17 @@ const imagePromptForRequest = text => text.replace(/(?<![\p{L}\p{N}_@<])(image|p
           <div class="hint kr-ref-status" role="status"></div>
         </div>
         <textarea class="kr-prompt" placeholder="Опишите изображение: кто или что в кадре, где, какой свет, какой стиль (фото, иллюстрация, постер)…"></textarea>
+        <div class="hint kr-inithint" style="margin-top:4px">🖼️ Можно перетащить сюда картинку (или вставить Ctrl+V): MiniMax H3 Image сделает по ней новую в выбранном размере (4/8/16 МП).</div>
+        <div class="kr-init" hidden style="margin-top:8px;display:flex;gap:12px;align-items:center;padding:8px 10px;border:1px solid var(--line-2);border-radius:10px">
+          <img class="kr-initimg" alt="" style="width:72px;height:72px;object-fit:cover;border-radius:8px">
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px"><b>Картинка-основа</b> <span class="kr-initname hint"></span></div>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:6px"><span style="font-size:12.5px;white-space:nowrap">Сходство</span>
+              <input type="range" class="kr-initlike" min="0" max="100" step="5" value="50" style="flex:1"><b class="kr-initv" style="min-width:34px;text-align:right">50</b></div>
+            <div class="hint" style="margin-top:2px">0 — картинка только как образец (модель рисует заново), 50 — та же композиция с новыми деталями, 90+ — почти та же картинка, но в большем разрешении. Формат кадра берётся с картинки.</div>
+          </div>
+          <button class="btn mini kr-initx" type="button" title="Убрать картинку">✕</button>
+        </div>
         <div class="kr-batch" hidden style="margin-top:10px">
           <div class="hint" style="margin-bottom:6px">Вставьте промпты одним куском: каждый отделите <b>пустой строкой</b> (или пронумеруйте: «1.», «Кадр 2:»). Приложение само разделит текст и поставит каждое изображение в очередь. Модель, формат и размер общие для всех.</div>
           <div style="display:flex;justify-content:space-between;align-items:center"><b class="kr-bcount"></b></div>
@@ -15128,8 +15379,49 @@ const imagePromptForRequest = text => text.replace(/(?<![\p{L}\p{N}_@<])(image|p
   gridResize($('.grid', root));
   $('.kr-asp', root).innerHTML = IMG_ASPECTS.map(([id, name, w, h]) => { const k = 18 / Math.max(w, h);
     return `<button class="chip" data-a="${id}"><i class="ar" style="width:${w * k}px;height:${h * k}px"></i>${name}${name !== id ? ` <small>${id}</small>` : ''}</button>`; }).join('');
+  /* a picture dropped into the prompt (as in SwarmUI): MiniMax H3 Image makes a new one from it at the chosen size */
+  let krInit = null;
+  const initBox = $('.kr-init', root), initLike = $('.kr-initlike', root);
+  const initFill = () => { initLike.style.setProperty('--p', initLike.value + '%'); $('.kr-initv', root).textContent = initLike.value; };
+  initLike.value = localStorage.getItem('h3-init-like') || '50'; initFill();
+  initLike.oninput = () => { initFill(); localStorage.setItem('h3-init-like', initLike.value); };
+  const setInit = file => {
+    if (krInit?.url) URL.revokeObjectURL(krInit.url);
+    krInit = file ? { file, url: URL.createObjectURL(file) } : null;
+    initBox.hidden = !krInit; initBox.style.display = krInit ? 'flex' : 'none'; $('.kr-inithint', root).hidden = !!krInit;
+    if (!krInit) return;
+    $('.kr-initimg', root).src = krInit.url;
+    const im = new Image(); im.onload = () => { $('.kr-initname', root).textContent = `· ${im.naturalWidth}×${im.naturalHeight}`; }; im.src = krInit.url;
+    if (S.engine !== 'h3img') { S.engine = 'h3img'; upd(); toast('Картинка работает с MiniMax H3 Image — модель переключена'); }
+  };
+  initBox.style.display = 'none';
+  $('.kr-initx', root).onclick = () => setInit(null);
+  const takePic = async dt => {
+    const f = [...(dt?.files || [])].find(x => x.type.startsWith('image/'));
+    if (f) return f;
+    const url = dt?.getData('text/uri-list') || dt?.getData('text/plain') || '';   // a picture dragged from the Library or a page
+    if (/^(\/api\/file\/|https?:\/\/(127\.0\.0\.1|localhost)[:/])/.test(url.trim())) {
+      try { const b = await (await fetch(url.trim())).blob(); if (b.type.startsWith('image/')) return new File([b], 'image.' + (b.type.split('/')[1] || 'png'), { type: b.type }); } catch (_) {}
+    }
+    return null;
+  };
+  const promptCard = $('.kr-prompt', root).closest('.card');
+  promptCard.addEventListener('dragover', e => { if ([...e.dataTransfer.types].some(t => t === 'Files' || t === 'text/uri-list')) { e.preventDefault(); promptCard.classList.add('over'); } });
+  promptCard.addEventListener('dragleave', e => { if (!promptCard.contains(e.relatedTarget)) promptCard.classList.remove('over'); });
+  promptCard.addEventListener('drop', async e => {
+    promptCard.classList.remove('over');
+    if (![...e.dataTransfer.types].some(t => t === 'Files' || t === 'text/uri-list')) return;
+    e.preventDefault();
+    const f = await takePic(e.dataTransfer);
+    if (f) setInit(f); else toast('Сюда можно перетащить картинку (PNG, JPG, WebP)');
+  });
+  $('.kr-prompt', root).addEventListener('paste', e => {
+    const f = [...(e.clipboardData?.files || [])].find(x => x.type.startsWith('image/'));
+    if (f) { e.preventDefault(); setInit(f); }
+  });
   const krForm = (text, project = imageProject, options = {}) => {
     const fd = new FormData(), engine = options.engine || S.engine;
+    if (krInit && engine === 'h3img') { fd.append('image', krInit.file, krInit.file.name || 'image.png'); fd.append('likeness', initLike.value); }
     fd.append('prompt', text); projectFields(fd, project);
     fd.append('aspect', options.aspect || S.aspect);
     fd.append('style', engine === 'krea' ? S.style : 'plain');
@@ -16586,6 +16878,7 @@ fetch('/api/version').then(r => r.json()).then(v => { $('#appVer').textContent =
       return;
     }
     if (!r.available) { if (manual) paint(`<span>У вас последняя версия (${esc(r.current)}).</span><button class="btn" data-a="later" type="button">Закрыть</button>`); return; }
+    if (r.own_build) { paint(`<span>У автора вышла версия <b>${esc(r.version)}</b> (у вас изменённая сборка ${esc(r.current)}). Обновление автора уберёт ваши функции: сначала перенесите их на новую версию и соберите свою сборку.</span><button class="btn" data-a="later" type="button">Понятно</button>`); return; }
     if (!r.can_update) { if (manual) paint(`<span>Вышла версия <b>${esc(r.version)}</b>, но эта копия программы не обновляется сама. Скачайте установщик со страницы релиза.</span><button class="btn" data-a="later" type="button">Закрыть</button>`); return; }
     u = r; ask();
   }
