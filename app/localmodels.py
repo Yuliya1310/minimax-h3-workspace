@@ -124,6 +124,13 @@ def validate(row, src):
         if sum((src / n).stat().st_size for n in required) < row["size"]*.93:
             raise ValueError("Размер весов не соответствует выбранному варианту.")
     else:
+        if row.get("role","").startswith("ltx_dit_") and src.suffix.lower()==".gguf":
+            with src.open("rb") as stream: header=stream.read(24)
+            if len(header)!=24 or header[:4]!=b"GGUF" or int.from_bytes(header[4:8],"little") not in (2,3) or not int.from_bytes(header[8:16],"little"):
+                raise ValueError("Неверный заголовок GGUF или неполный файл.")
+            if row["size"] and abs(src.stat().st_size-row["size"])>max(row["size"]*.03,4096):
+                raise ValueError("Размер GGUF не соответствует ожидаемому. Проверьте полноту файла.")
+            return
         info = tensors(src)
         if row["name"] == "*.safetensors" or row["category"] == "loras" and row.get("custom"):
             if not any(re.search(r"lora[._](up|down|a|b)|lora_[ab]|hada_w|lokr_w", k, re.I) for k in info):

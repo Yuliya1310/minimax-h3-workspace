@@ -47,6 +47,8 @@ import iconpost
 import errorhelp
 import llmapi
 import monitor
+import generation_timing as genclock
+import quant_runtime
 import mossimg
 import mp4info
 import projects as prj
@@ -184,6 +186,7 @@ RENT_SITE = "https://immers.cloud/"
 import workflows as wf
 import texture3d
 import localmodels
+import ltx
 
 # frozen builds keep code inside the bundle but user data next to the exe
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -228,6 +231,25 @@ class Library:
     def remove(self, item_id):
         self.items = [x for x in self.items if x["id"] != item_id]
         self.save()
+
+
+GEN_REQUEST_START = contextvars.ContextVar("gen_request_start", default=None)
+
+@web.middleware
+async def mark_generation_request(request, handler):
+    started = time.monotonic()
+    try:
+        # Browser reports time spent assembling the request body, before the upload begins.
+        pre = float(request.headers.get("X-Workspace-Prepare-Ms", "0")) / 1000
+        if math.isfinite(pre) and 0 <= pre <= 600:
+            started -= pre
+    except (ValueError, TypeError):
+        pass
+    token = GEN_REQUEST_START.set(started)
+    try:
+        return await handler(request)
+    finally:
+        GEN_REQUEST_START.reset(token)
 
 
 RH_IMAGE = contextvars.ContextVar("rh_image", default=None)   # the RunningHub client while a picture request goes to the cloud
@@ -512,7 +534,8 @@ class App:
         return {**catalog.DEFAULT_CHOICE, **(self.config.get("choice") or {}), **(self.config.get("choice_override") or {})}
 
     def modes(self):
-        modes = list(self.config.get("modes") or catalog.MODE_ROLES)
+        modes = list(self.config.get("modes") or [m for m in catalog.MODE_ROLES if m != "ltx"])
+        if modes == ["ltx"]: return modes
         if "actor" not in modes and ("refs" in modes or "lipsync" in modes):
             modes.append("actor")  # same models, so set-ups made before this mode existed get it too
         if "swap" not in modes and "refs" in modes:
@@ -588,7 +611,7 @@ class App:
         nodes_dir = root / "ComfyUI" / "custom_nodes"
         if not nodes_dir.is_dir():
             return []
-        return [p["name"] for p in catalog.NODE_PACKS if not (nodes_dir / p["name"]).exists()]
+        return [p["name"] for p in catalog.node_packs_for(self.modes()) if not engine.node_pack_present(nodes_dir,p)]
 
     async def install_missing_packs(self):
         """Put the missing node packs in place, then start ComfyUI. Runs in the background so the app opens at once;
@@ -596,7 +619,7 @@ class App:
         async def quiet(_ev):
             pass
         try:
-            await engine.Installer(ROOT, self.session, quiet).install_nodes(self.comfy_root())
+            await engine.Installer(ROOT, self.session, quiet).install_nodes(self.comfy_root(),self.modes())
         except Exception as e:
             print(f"Не удалось докачать ноды ({type(e).__name__}): {e}", file=sys.stderr)
         if not self.process:
@@ -649,7 +672,7 @@ class App:
 
     def start_managed(self):
         root = self.comfy_root()
-        engine.disable_duplicate_packs(root / "ComfyUI" / "custom_nodes")
+        if set(self.modes()) != {"ltx"}: engine.disable_duplicate_packs(root / "ComfyUI" / "custom_nodes")
         flags, _err = engine.parse_flags(self.config.get("comfy_flags"))
         selected = self.config.get("comfy_gpu_uuid") or ""
         available = {row[0] for row in engine.nvidia_rows("uuid")} if selected else set()
@@ -811,6 +834,8 @@ class App:
             self.auto_modes.add("refs")
         if self.config.get("engine") != "cloud" and all(r in found for r in catalog.MODE_ROLES["ideogram"]):
             self.auto_modes.add("ideogram")
+        if self.config.get("engine") == "external" and any(all(r in found for r in ltx.roles(ltx.params({"profile":p}))) for p in ("q2","q4","int8","bf16")):
+            self.auto_modes.add("ltx")
         needed = catalog.roles_for(self.modes())
         missing = [entries[r] for r in needed if r in entries and r not in found]
         self.model_names, self.missing = names, missing
@@ -941,6 +966,10 @@ class App:
             job["state"] = "running"
             job["t_exec"] = asyncio.get_event_loop().time()
             await self.send_stage(job, "load")
+        elif t == "execution_cached":
+            clock = getattr(self, "_generation_clocks", {}).get(pid)
+            if clock and any(job["stages"].get(str(n)) in ("sample", "sample2") for n in d.get("nodes", [])):
+                clock.cached_sampler = True
         elif t == "executing" and d.get("node"):
             stage = job["stages"].get(d["node"])
             if stage:
@@ -962,6 +991,53 @@ class App:
             await self.broadcast({"type": "interrupted", "prompt_id": pid})
             self.jobs.pop(pid, None)
 
+    def generation_history(self):
+        # Separate timing-only file, no settings, personal media, or workflow edits.
+        if "_generation_history" not in self.__dict__:
+            try:
+                value = json.loads((DATA_DIR / "generation_timing.json").read_text(encoding="utf-8"))
+                self._generation_history = value if isinstance(value, dict) else {}
+            except (OSError, ValueError):
+                self._generation_history = {}
+        return self._generation_history
+
+    def remember_generation_timing(self, timing):
+        if not timing.get("trainable") or not timing.get("execution"):
+            return
+        history = self.generation_history()
+        key = timing["profile"]
+        rows = history.pop(key, [])
+        history[key] = ([r for r in rows if isinstance(r, dict)] if isinstance(rows,list) else [])[-7:] + [timing]
+        for old in list(history)[:-128]:
+            history.pop(old,None)
+        path = DATA_DIR / "generation_timing.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(history,ensure_ascii=False),encoding="utf-8")
+        tmp.replace(path)
+
+    async def start_generation_clock(self, pid, graph, provider="local", submitted=None, meta=None):
+        job = self.jobs.get(pid)
+        if not job and meta is None:
+            return
+        try:
+            now = time.monotonic()
+            submitted = submitted if submitted is not None else now
+            started = GEN_REQUEST_START.get()
+            if started is None:
+                started = submitted
+            key = genclock.profile_key(graph, (job or {}).get("meta") or meta or {}, provider,
+                                       self.config.get("comfy_gpu_uuid") or self.config.get("rh_instance") or "")
+            history = self.generation_history().get(key, [])
+            if not isinstance(history,list):history=[]
+            history = [r for r in history if isinstance(r,dict) and r.get("trainable") and r.get("execution") and isinstance(r.get("phases"),list)][-8:]
+            clock = genclock.RunClock(started, submitted, key, history, provider)
+            self.__dict__.setdefault("_generation_clocks", {})[pid] = clock
+            await self.broadcast({"type": "stage", "prompt_id": pid,
+                                  "stage": "cloud_queued" if provider == "cloud" else "queued",
+                                  "step": None, "max": None})
+        except Exception as exc:
+            self.note_error(f"Не удалось начать измерение времени: {exc}")
+
     async def send_stage(self, job, stage, step=None, total=None, node=None):
         job["stage"] = stage
         msg = {"type": "stage", "prompt_id": job["prompt_id"], "stage": stage, "step": step, "max": total}
@@ -975,6 +1051,8 @@ class App:
     async def finish_job(self, job):
         pid = job["prompt_id"]
         self.jobs.pop(pid, None)
+        if pid in getattr(self, "_generation_clocks", {}):
+            await self.send_stage(job, "archive")
         # ComfyUI sends «success» a moment BEFORE it writes the result into its history (it still registers the files); on a busy or
         # slow machine the first look is empty although the video is already in the output folder: look again for up to ~40 seconds
         outputs = {}
@@ -1060,6 +1138,48 @@ class App:
         await self.broadcast({"type": "done", "prompt_id": pid, "item": items[0], "items": items})
 
     async def broadcast(self, payload):
+        pid = payload.get("prompt_id")
+        clocks = getattr(self, "_generation_clocks", {})
+        clock = clocks.get(pid)
+        kind = payload.get("type")
+        try:
+            if clock is not None:
+                now = time.monotonic()
+                if kind == "stage":
+                    clock.event(payload.get("stage"), now, step=payload.get("step"), total=payload.get("max"), scene=payload.get("scene"))
+                    payload = {**payload, "timing": clock.view(now)}
+                elif kind == "ffprog":
+                    clock.event("ffmpeg",now,step=payload.get("pct"),total=100)
+                    payload={**payload,"timing":clock.view(now)}
+                elif kind in ("done", "error", "interrupted"):
+                    timing = clock.finish(now)
+                    clocks.pop(pid, None)
+                    payload = {**payload, "timing": timing}
+                    if kind == "done":
+                        try:
+                            self.remember_generation_timing(timing)
+                        except OSError as exc:
+                            self.note_error(f"Не удалось обновить историю длительности: {exc}")
+                        # Keep media and existing metadata intact; the new timing is an additional field.
+                        results = payload.get("items") or ([payload["item"]] if payload.get("item") else [])
+                        changed = False
+                        for item in results:
+                            if not isinstance(item, dict):
+                                continue
+                            item["timing"] = timing
+                            saved = self.library.get(item.get("id"))
+                            if saved is not None:
+                                saved["timing"] = timing
+                                changed = True
+                        if payload.get("item") and isinstance(payload["item"], dict):
+                            payload["item"]["timing"] = timing
+                        if changed:
+                            try:
+                                self.library.save()
+                            except OSError as exc:
+                                self.note_error(f"Не удалось сохранить время генерации: {exc}")
+        except Exception as exc:
+            self.note_error(f"Ошибка учёта времени, генерация не затронута: {exc}")
         if payload.get("type") == "error" and isinstance(payload.get("message"), str):   # every error goes to the screen with a plain explanation
             payload = {**payload, "message": errorhelp.explain(payload["message"])}
         text = json.dumps(payload, ensure_ascii=False)
@@ -1146,7 +1266,12 @@ class App:
             if src and src.is_file() and src.parent == dest_dir:
                 return False
             dest = dest_dir / f"{str(item.get('date', ''))[:10].replace('-', '')}_{item['id']}_{f['filename']}"
-            if project and (title := item.get("studio_video_name")):
+            title = item.get("studio_video_name") if project else None
+            if not title and item.get("mode") == "ltx":
+                candidate = item.get("result_name", "")
+                if isinstance(candidate,str) and re.fullmatch(r"[\w-]{1,76}",candidate):
+                    title = candidate
+            if title:
                 for candidate in studio_video_paths(dest_dir, title, Path(f["filename"]).suffix):
                     try:
                         candidate.touch(exist_ok=False)
@@ -1330,12 +1455,12 @@ class App:
             missing = {n["pack"] for n in await self.nodes_status() if not n["have"]}
         except aiohttp.ClientError:
             return web.json_response({"error": "ComfyUI не отвечает: запустите его, чтобы программа увидела, каких нод не хватает."}, status=503)
-        packs = [p for p in catalog.NODE_PACKS if p["name"] in missing]
+        packs = [p for p in catalog.node_packs_for(self.modes()) if p["name"] in missing]
         py = next((c for c in (nodes_dir.parent.parent / "python_embeded" / "python.exe", nodes_dir.parent / "python_embeded" / "python.exe") if c.exists()), None)
         done, skipped, failed = [], [], []
         for pack in packs:
             target = nodes_dir / pack["name"]
-            if target.exists():
+            if engine.node_pack_present(nodes_dir,pack):
                 skipped.append(pack["name"])   # the folder is there, ComfyUI just has not loaded it: a restart is needed
                 continue
             zpath = nodes_dir.parent / f'_h3_{pack["name"]}.zip'
@@ -1347,10 +1472,13 @@ class App:
                         if r.status != 200:
                             continue
                         zpath.write_bytes(await r.read())
-                    with zipfile.ZipFile(zpath) as z:
-                        top = z.namelist()[0].split("/")[0]
-                        z.extractall(nodes_dir)
-                    (nodes_dir / top).rename(target)
+                    if pack.get("ltx_safe"):
+                        await asyncio.to_thread(engine.extract_ltx_node_pack,zpath,nodes_dir,pack)
+                    else:
+                        with zipfile.ZipFile(zpath) as z:
+                            top = z.namelist()[0].split("/")[0]
+                            z.extractall(nodes_dir)
+                        (nodes_dir / top).rename(target)
                     ok = True
                     break
                 except Exception as e:
@@ -1361,6 +1489,11 @@ class App:
                 continue
             done.append(pack["name"])
             req_txt = target / "requirements.txt"
+            if pack.get("ltx_safe"):
+                if pack["name"]=="ComfyUI-GGUF":
+                    # LTX has a scoped installer with an explicit restart/repair flow.
+                    if not py or not await engine.gguf_dependency_ok(py,os.environ.copy()):failed.append("GGUF: установите библиотеку gguf через «Модели и файлы» в LTX")
+                continue
             if py and req_txt.exists() and req_txt.read_text(encoding="utf-8", errors="ignore").strip():
                 proc = await asyncio.create_subprocess_exec(str(py), "-s", "-m", "pip", "install", "-r", str(req_txt),
                                                             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
@@ -1509,6 +1642,21 @@ class App:
         if not roles:
             raise web.HTTPBadRequest(text="Неизвестная модель")
         entries = [catalog.model_entry(r, choice[r]) for r in roles]
+        if not managed and any(r.startswith("ltx_") for r in roles):
+            try:
+                code,kinds=await self.comfy_json("GET","/experiment/models")
+                if code!=200 or not isinstance(kinds,list):raise ValueError()
+                roots={k["name"]:[Path(x).resolve() for x in k.get("folders",[])] for k in kinds}
+            except Exception:
+                raise web.HTTPBadRequest(text="Запустите подключённый ComfyUI, чтобы проверить папку моделей перед скачиванием LTX.")
+            for role,entry in zip(roles,entries):
+                if not role.startswith("ltx_"):continue
+                dest=(p/entry["category"]/Path(entry["name"].replace("\\","/"))).resolve()
+                if not any(dest.is_relative_to(r) for r in roots.get(entry["category"],[])):
+                    registered=", ".join(str(r) for r in roots.get(entry["category"],[])) or "нет зарегистрированных папок"
+                    raise web.HTTPBadRequest(text=f"ComfyUI не видит выбранную папку для {entry['category']}. Доступные папки: {registered}. Выберите их общую папку models или скачайте файл вручную и нажмите «Выбрать файл».")
+        if any(entry.get("gated") and entry.get("role","").startswith("ltx_") for entry in entries):
+            raise web.HTTPBadRequest(text="Для закрытых весов LTX откройте точную страницу модели, примите условия автора, скачайте файл и подключите через «Выбрать файл».")
         if any(entry.get("gated") for entry in entries):
             raise web.HTTPBadRequest(text="Для Ideogram 4.6 нужно принять лицензию на Hugging Face и скачать закрытые файлы вручную: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy . Остальные модели можно скачать отдельно.")
         free=shutil.disk_usage(p).free
@@ -1635,6 +1783,8 @@ class App:
     def model_hint(self, mode, text):
         """After a ComfyUI error that smells like a wrong model file or NVFP4/VRAM failure: say clearly what to do."""
         txt = text or ""
+        if quant_runtime.ERROR_RE.search(txt):
+            return ""
         roles = catalog.MODE_ROLES.get(mode, [])
         if re.search(r"cudaErrorNotReady|device not ready|quant_ops|cuda.*error|out of memory", txt, re.I):
             if any("nvfp4" in (self.model_names.get(r) or "").lower() for r in roles if r != "text_encoder"):
@@ -1781,6 +1931,7 @@ class App:
             "profiles": {k: {"title": v["title"], "about": v["about"], "sizes": sizes[k]} for k, v in catalog.PROFILES.items()},
             "install_dir": install_dir, "need_gb": need_gb,
             "download_bytes": catalog.COMFY_SIZE + sum(m["size"] for m in plan),
+            "ltx_profile_gb": {p:round(sum(catalog.model_entry(r,catalog.DEFAULT_CHOICE[r])["size"] for r in ltx.roles(ltx.params({"profile":p})))/1e9,1) for p in ("q2","q4","int8","bf16")},
             "found_installs": await asyncio.to_thread(engine.find_installs),
             "app_drive": (Path(sys.executable).drive if getattr(sys, "frozen", False) else ""),
             "plan": [{k: m[k] for k in ("role", "title", "file", "size", "variant")} for m in plan],
@@ -1918,7 +2069,7 @@ class App:
         try:
             Path(install_dir).mkdir(parents=True, exist_ok=True)
             root = await inst.install_comfy(install_dir)
-            await inst.install_nodes(root)
+            await inst.install_nodes(root,self.modes())
             if models_dir:
                 inst.write_extra_paths(root, models_dir)
             await inst.step("start", "progress", label="Запускаем ComfyUI…")
@@ -1941,9 +2092,9 @@ class App:
                 if not_visible:
                     raise RuntimeError("ComfyUI не видит обязательные файлы: " + ", ".join(not_visible))
             else:
-                await inst.step("models", "done", label="Все модели уже есть")
+                await inst.step("models", "done", label="Модели LTX выбираются и подключаются в самом разделе" if "ltx" in self.modes() else "Все модели уже есть")
             self.config.update(setup_done=True)
-            await self.setup_emit({"type": "setup", "step": "finish", "state": "done", "label": "Готово!"})
+            await self.setup_emit({"type": "setup", "step": "finish", "state": "done", "label": "Движок готов. Выберите модели в разделе LTX 2.5." if "ltx" in self.modes() else "Готово!", "ltx_deferred": "ltx" in self.modes()})
         except engine.Cancelled:
             await self.setup_emit({"type": "setup", "step": "finish", "state": "cancelled",
                                    "label": "Установка остановлена. Скачанное сохранено — можно продолжить позже."})
@@ -1978,6 +2129,12 @@ class App:
         except Exception as e:
             comfy["ошибка связи"] = f"{type(e).__name__}: {e}"
             models = []
+        try:
+            qr=await self.quant_runtime_status(force=True)
+            comfy["INT8-библиотеки"]=qr.get("message")
+            comfy["версии INT8"]=json.dumps(qr.get("packages",[]),ensure_ascii=False)
+        except Exception:
+            comfy["INT8-библиотеки"]="Не удалось проверить"
         hw = await asyncio.to_thread(engine.detect_hardware, self.config.get("install_dir"))
         long_states = []
         try:
@@ -2038,6 +2195,24 @@ class App:
                 QUEUE_FILE.unlink()
         except OSError:
             pass
+
+    async def h_ltx_navigation_status(self, req):
+        """Read-only reconciliation if a terminal WebSocket event was missed."""
+        body = await req.json()
+        raw_ids = body.get("ids", []) if isinstance(body, dict) else []
+        ids = {x for x in raw_ids[:100] if isinstance(x, str) and 0 < len(x) <= 100} if isinstance(raw_ids, list) else set()
+        jobs = self.jobs
+        clocks = getattr(self, "_generation_clocks", {})
+        active = {pid for pid, j in jobs.items() if (j.get("meta") or {}).get("mode") == "ltx"}
+        # finish_job removes jobs before importing/archiving their results; keep
+        # the generation clock active until the terminal event is actually sent.
+        active.update(pid for pid in ids if pid in clocks or pid in jobs)
+        results = {}
+        for item in self.library.items:
+            pid = item.get("prompt_id")
+            if pid in ids and pid not in active and item.get("mode") == "ltx" and not item.get("trashed"):
+                results[pid] = self.public(item)
+        return web.json_response({"active": sorted(active), "results": results})
 
     async def h_queue_saved(self, _req):
         return web.json_response({"count": len(self.saved_queue),
@@ -2210,6 +2385,8 @@ class App:
             return web.json_response({"error": "Эта кнопка только для встроенного ComfyUI."}, status=400)
         if self.installer or getattr(self, "comfy_updating", False):
             return web.json_response({"error": "Сейчас идёт установка или обновление. Дождитесь конца."}, status=409)
+        if self.jobs or await self.comfy_busy():
+            return web.json_response({"error":"Дождитесь завершения генерации, затем установите недостающие ноды."},status=409)
         root = self.comfy_root()
         before = set(self.missing_node_packs())
         self.comfy_updating = True
@@ -2221,7 +2398,7 @@ class App:
                 pass
             err = None
             try:
-                await engine.Installer(ROOT, self.session, quiet).install_nodes(root)
+                await engine.Installer(ROOT, self.session, quiet).install_nodes(root,self.modes())
             except Exception as e:
                 err = f"{type(e).__name__}: {e}"
             self.start_managed()
@@ -2414,6 +2591,7 @@ class App:
             workspace = {"studio": "rhlong", "video": "video", "lipsync": "lipsync"}.get(cid, "rh" + cid)
             meta["studio_project"] = {**project, "folder": self.studio_project_folder(project), "workspace": workspace}
         self.jobs[pid] = {"prompt_id": pid, "state": "queued", "stages": {}, "stage": None, "meta": meta, "task": task}
+        await self.start_generation_clock(pid, graph, "cloud")
         asyncio.create_task(self.poll_cloud(rh, pid))
         return web.json_response({"prompt_id": pid, "seed": seed})
 
@@ -2703,6 +2881,7 @@ class App:
         pid = "rh-" + task
         self.jobs[pid] = {"prompt_id": pid, "state": "queued", "stages": {}, "stage": None,
                           "meta": dict(meta, cloud=True), "task": task}
+        await self.start_generation_clock(pid, graph, "cloud")
         asyncio.create_task(self.poll_cloud(rh, pid))
         return web.json_response({"prompt_id": pid, "seed": meta["seed"]})
 
@@ -2718,6 +2897,8 @@ class App:
                     if stage:
                         await self.send_stage(job, stage)
                 if status == "SUCCESS":
+                    if pid in getattr(self, "_generation_clocks", {}):
+                        await self.send_stage(job, "archive")
                     outs = await rh.outputs(job["task"]) or []
                     if job.get("image"):
                         await self.finish_rh_image(job, pid, outs)
@@ -2802,6 +2983,7 @@ class App:
         meta = dict(meta, cloud=True, sub=f'{meta.get("sub", "")} · RunningHub'.strip(" ·"))
         self.jobs[pid] = {"prompt_id": pid, "state": "queued", "stages": {}, "stage": None, "meta": meta, "task": task,
                           "titles": titles or {}, "image": (graph, key, wf_id, saved)}
+        await self.start_generation_clock(pid, graph, "cloud")
         asyncio.create_task(self.poll_cloud(rh, pid))
         return web.json_response({"prompt_id": pid, "seed": meta["seed"]})
 
@@ -2945,6 +3127,10 @@ class App:
         rh = self.rh()
         if rh:
             return await self.queue_cloud(rh, graph, stages, meta)
+        if getattr(self,"quant_repairing",False):
+            raise web.HTTPServiceUnavailable(text="Подождите окончания исправления библиотек INT8.")
+        if quant_runtime.graph_needs_runtime(graph):
+            await self.require_quant_runtime()
         await self.stop_llm()  # the agent's model and H3 do not fit in VRAM together
         if (meta or {}).get("mode") != "accelerated" and (meta or {}).get("model") != "ideogram":
             self.apply_lora_strengths(graph)
@@ -2988,6 +3174,7 @@ class App:
                 pass
         if getattr(self, "comfy_restarting", False):
             raise web.HTTPServiceUnavailable(text="ComfyUI перезапускается. Повторите запуск после подключения.")
+        timing_submitted = time.monotonic()
         status, res = await self.comfy_json("POST", "/prompt", json={
             "prompt": graph, "client_id": CLIENT_ID,
             "extra_data": {"preview_method": "auto"}})
@@ -2997,6 +3184,7 @@ class App:
         self.jobs[pid] = {"prompt_id": pid, "state": "queued", "stages": stages, "stage": None, "meta": meta, "last_output": last_output, "titles": titles or {},
                           "graph": graph, "scenes": scenes,
                           "t0": asyncio.get_event_loop().time()}
+        await self.start_generation_clock(pid, graph, submitted=timing_submitted)
         return web.json_response({"prompt_id": pid, "seed": meta["seed"], "queue_number": res.get("number")})
 
     async def comfy_old(self):
@@ -3380,9 +3568,118 @@ class App:
             "aspect": item.get("aspect", ""), "q": item.get("q", ""), "len": item.get("len", 0.0), "res": res, "seed": seed,
                 "src": item.get("id", ""), "src_file": src_file, **({"studio_project": item["studio_project"]} if item.get("studio_project") else {})})
 
+    async def quant_runtime_target(self):
+        """Resolve the engine actually selected by the user; never guess a different install."""
+        if self.rh() or urllib.parse.urlparse(self.comfy).hostname not in ("127.0.0.1","localhost","::1"):
+            return None
+        managed=self.config.get("engine")=="managed"
+        if managed:
+            base=self.comfy_root()
+            if not base:return None
+            py=base/"python_embeded"/"python.exe";root=base/"ComfyUI"
+            env=engine.local_env(base)
+        else:
+            py=await self.running_comfy_python()
+            if not py:
+                known=self.config.get("own_comfy_python")
+                py=Path(known) if known and Path(known).is_file() else None
+            if not py:
+                known=self.config.get("own_comfy_dir")
+                if known:
+                    base=Path(known)
+                    py=next((p for p in (base/"python_embeded"/"python.exe",base.parent/"python_embeded"/"python.exe") if p.is_file()),None)
+            if not py:return None
+            candidates=[py.parent.parent/"ComfyUI"]
+            known=self.config.get("own_comfy_dir")
+            if known:candidates.extend([Path(known),Path(known)/"ComfyUI"])
+            root=next((p for p in candidates if (p/"requirements.txt").is_file() and (p/"comfy").is_dir()),None)
+            if not root:return None
+            env={k:v for k,v in os.environ.items() if k.upper() not in ("PYTHONHOME","PYTHONPATH")}
+        if not py.is_file() or not (root/"requirements.txt").is_file():return None
+        return root,py,env,managed
+
+    async def quant_runtime_status(self, force=False):
+        if getattr(self,"quant_repairing",False):
+            return {"state":"checking","message":"Идёт исправление библиотек INT8.","packages":[],"specs":[],"repairable":False}
+        try:
+            # Do not launch a Python probe for every progress refresh. Force checks on generation and explicit recheck.
+            cache=getattr(self,"_quant_runtime_cache",None)
+            if cache and not force and time.monotonic()-cache[0]<10:
+                return cache[1]
+            target=await self.quant_runtime_target()
+            if not target:return {"state":"unknown","message":"Не определена локальная копия ComfyUI для проверки INT8-библиотек.","packages":[],"specs":[],"repairable":False}
+            root,py,env,managed=target
+            out=await asyncio.to_thread(quant_runtime.check,root,py,env,engine.CREATE_NO_WINDOW)
+            out["managed"]=managed
+            self._quant_runtime_cache=(time.monotonic(),out)
+            return out
+        except Exception as exc:
+            return {"state":"unknown","message":"Не удалось проверить INT8-библиотеки: "+str(exc),"packages":[],"specs":[],"repairable":False}
+
+    async def require_quant_runtime(self):
+        if getattr(self,"quant_repairing",False):
+            raise web.HTTPServiceUnavailable(text="Подождите окончания исправления библиотек INT8.")
+        status=await self.quant_runtime_status()
+        if status["state"]=="incompatible":
+            raise web.HTTPBadRequest(text=status["message"]+". Откройте «Настройки» → «Движок» → «Исправить библиотеки INT8». Веса моделей менять не нужно.")
+
+    async def h_quant_runtime_status(self,req):
+        return web.json_response(await self.quant_runtime_status(force=req.query.get("force")=="1"))
+
+    async def h_quant_runtime_repair(self,req):
+        body=await req.json()
+        if getattr(self,"quant_repairing",False) or getattr(self,"comfy_updating",False) or self.installer or self.jobs or getattr(self,"ff_procs",{}) or await self.app_busy_quant():
+            raise web.HTTPConflict(text="Дождитесь завершения генераций и установок.")
+        target=await self.quant_runtime_target()
+        status=await self.quant_runtime_status(force=True)
+        if not target or not status.get("repairable") or status.get("state")!="incompatible":
+            raise web.HTTPBadRequest(text="Исправление не требуется или точная версия не определена. Сначала проверьте библиотеки.")
+        root,py,env,managed=target
+        if str(root.resolve())!=status.get("root") or str(py.resolve())!=status.get("python") or body.get("root")!=status.get("root") or body.get("specs")!=status.get("specs") or body.get("confirmed") is not True:
+            raise web.HTTPBadRequest(text="Папка или версии изменились. Проверьте снова и подтвердите исправление.")
+        if not managed:
+            try:
+                code,_=await self.comfy_json("GET","/system_stats",timeout=aiohttp.ClientTimeout(total=3))
+            except Exception:code=0
+            if code==200:raise web.HTTPConflict(text="Сначала закройте свой ComfyUI (не Workspace), затем нажмите «Исправить библиотеки INT8» ещё раз.")
+        if self.jobs or await self.comfy_busy():
+            raise web.HTTPConflict(text="Сейчас идёт генерация. Дождитесь окончания.")
+        self.quant_repairing=True;self.comfy_updating=True
+        restart=managed and self.process is not None
+        try:
+            if restart:await asyncio.to_thread(self.process.stop)
+            cmd=quant_runtime.repair_args(py,status["specs"])
+            try:
+                result=await asyncio.to_thread(subprocess.run,cmd,cwd=str(root),env=env,capture_output=True,timeout=600,creationflags=engine.CREATE_NO_WINDOW)
+            except (OSError,subprocess.TimeoutExpired) as exc:
+                self.note_error("Исправление INT8: "+str(exc))
+                raise web.HTTPBadRequest(text="Установка библиотек не завершилась. Проверьте интернет и повторите проверку.")
+            tail=(result.stdout+result.stderr).decode("utf-8","replace")[-600:]
+            if result.returncode:
+                self.note_error("Исправление INT8: "+tail)
+                raise web.HTTPBadRequest(text="Не удалось установить указанные библиотеки. Проверьте интернет. "+tail)
+            self._quant_runtime_cache=None
+            checked=await asyncio.to_thread(quant_runtime.check,root,py,env,engine.CREATE_NO_WINDOW)
+            checked["managed"]=managed
+            self._quant_runtime_cache=(time.monotonic(),checked)
+            if checked["state"]!="ready":
+                raise web.HTTPBadRequest(text="Библиотеки установлены, но проверка не пройдена: "+checked["message"]+". Пришлите отчёт разработчику.")
+            return web.json_response({"ok":True,"status":checked,"restart_external":not managed})
+        finally:
+            try:
+                if restart:
+                    self.start_managed()
+                    await self.watch_start()
+            finally:
+                self.quant_repairing=False;self.comfy_updating=False
+
+    async def app_busy_quant(self):
+        return await self.comfy_busy() or bool(getattr(self,"ideogram_magic_busy",False))
+
     async def ideogram_models(self, magic=False, edit=False, compose=False):
         if RH_IMAGE.get() or self.rh():
             raise web.HTTPBadRequest(text="Ideogram 4.6 в этом разделе работает только в локальном ComfyUI, не на RunningHub.")
+        await self.require_quant_runtime()
         await self.resolve_models()
         roles = (*ideogram.ROLES, ideogram.MAGIC_ROLE) if magic else ideogram.ROLES
         missing = []
@@ -3428,7 +3725,7 @@ class App:
                 roles.append({"role":role,"file":e["file"],"category":e["category"],"gated":bool(e.get("gated")),
                               "have":e["file"] in getattr(self,"visible",{}).get(e["category"],set()),"optional":role==ideogram.MAGIC_ROLE})
             folder=await self.model_download_root()
-            return web.json_response({"online":True,"files":roles,"samplers":await self.ideogram_samplers(),"model_folder":str(folder) if folder else "","managed":self.config.get("engine")=="managed"})
+            return web.json_response({"online":True,"files":roles,"samplers":await self.ideogram_samplers(),"model_folder":str(folder) if folder else "","managed":self.config.get("engine")=="managed","quant_runtime":await self.quant_runtime_status()})
         except Exception:
             return web.json_response({"online":False,"reason":"ComfyUI не отвечает."})
 
@@ -5071,7 +5368,10 @@ class App:
                 d = self.project_results_path(project["id"]) or (d / "Проекты" / project["folder"])
             d.mkdir(parents=True, exist_ok=True)
             dest = d / f"{now.strftime('%Y%m%d')}_{iid}_montage.mp4"
-            args = vmix.build_args(ff, jobdir, clips, (W, H), fps, tracks, grain, quality, no_audio, dest)
+            # Match the ComfyUI complete_audio contract: the original song replaces embedded scene audio.
+            # Explicitly added audio tracks remain additive.
+            args = vmix.build_args(ff, jobdir, clips, (W, H), fps, tracks, grain, quality, no_audio, dest,
+                                   replace_clip_audio=bool(music_bytes) and not no_audio)
         except Exception:
             shutil.rmtree(jobdir, ignore_errors=True)
             raise
@@ -5080,6 +5380,7 @@ class App:
         if project:
             meta["studio_project"] = project
         self.ff_procs[pid] = {}
+        await self.start_generation_clock(pid, {}, "ffmpeg", meta={**meta,"model":quality,"fps":fps})
         asyncio.create_task(self._montage_ff_run(ff, args, pid, jobdir, dest, iid, now, meta, total))
         return web.json_response({"prompt_id": pid})
 
@@ -5444,7 +5745,7 @@ class App:
         d = str(raw or self.config.get("ext_models_dir") or "").strip().strip('"')
         return Path(d) if d else None
 
-    MODEL_SUBS = ("diffusion_models", "vae", "clip_vision", "checkpoints", "text_encoders", "loras")
+    MODEL_SUBS = ("diffusion_models", "vae", "clip_vision", "checkpoints", "text_encoders", "loras", "latent_upscale_models")
 
     async def comfy_dirs(self, raw=""):
         """(models, custom_nodes) of the ComfyUI in use, None for what is not known. The user's own ComfyUI: the folder they chose (the ComfyUI
@@ -9775,7 +10076,7 @@ async def motion_studio(req):
 
 def build_app(comfy_override=None):
     state = App(comfy_override)
-    app = web.Application(client_max_size=300 * 1024 * 1024)
+    app = web.Application(client_max_size=300 * 1024 * 1024, middlewares=[mark_generation_request])
     if MOTION_ENABLED:
         app.router.add_get("/motion/{asset:.*}", motion_studio)
         app.router.add_post("/motion/{asset:.*}", motion_studio)
@@ -9860,6 +10161,7 @@ def build_app(comfy_override=None):
         web.post("/api/support", state.h_support),
         web.post("/api/rent/open", state.h_rent_open),
         web.get("/api/rent/info", state.h_rent_info),
+        web.post("/api/ltx/navigation-status", state.h_ltx_navigation_status),
         web.get("/api/queue/saved", state.h_queue_saved),
         web.post("/api/queue/resume", state.h_queue_resume),
         web.post("/api/queue/discard", state.h_queue_discard),
@@ -9867,12 +10169,21 @@ def build_app(comfy_override=None):
         web.post("/api/report", state.h_report),
         web.post("/api/setup/reset", state.h_setup_reset),
         web.post("/api/generate/video", state.video_route("video", state.h_generate_video)),
+        web.get("/ui/ltx.js",ltx.ui),
+        web.get("/api/ltx/status", functools.partial(ltx.status,state)),
+        web.post("/api/ltx/nodes", functools.partial(ltx.ltx_node_action,state,root=ROOT)),
+        web.get("/api/ltx/loras", functools.partial(ltx.lora_list,state)),
+        web.post("/api/ltx/loras/open-folder", functools.partial(ltx.lora_open_folder,state)),
+        web.post("/api/ltx/enhance", functools.partial(ltx.enhance,state)),
+        web.post("/api/generate/ltx", functools.partial(ltx.generate,state,root=ROOT,project_of=studio_project_of,tag_outputs=tag_studio_outputs)),
         web.get("/api/accelerated/status", functools.partial(accelerated.status, state)),
         web.get("/ui/accelerated.js", accelerated.ui),
         web.post("/api/accelerated/prepare", functools.partial(accelerated.prepare, state)),
         web.post("/api/accelerated/file", functools.partial(accelerated.file_action, state)),
         web.post("/api/generate/accelerated", state.video_route('accelerated', functools.partial(accelerated.generate, state))),
         web.post("/api/generate/krea", state.image_route(state.h_generate_krea)),
+        web.get("/api/quant-runtime/status", state.h_quant_runtime_status),
+        web.post("/api/quant-runtime/repair", state.h_quant_runtime_repair),
         web.get("/api/ideogram/status", state.h_ideogram_status),
         web.post("/api/ideogram/caption", state.h_ideogram_caption),
         web.post("/api/ideogram/magic", state.h_ideogram_magic),

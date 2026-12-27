@@ -21,8 +21,8 @@ class Response:
         pass
 
     async def json(self):
-        return {"tag_name": "v2.9", "html_url": "https://github.com/Yuliya1310/minimax-h3-workspace/releases/tag/v2.9",
-                "assets": [{"name": updater.ASSET, "browser_download_url": updater.DOWNLOAD_PREFIX + "v2.9/" + updater.ASSET}]}
+        return {"tag_name": "v3.0", "html_url": "https://github.com/Yuliya1310/minimax-h3-workspace/releases/tag/v3.0",
+                "assets": [{"name": updater.ASSET, "browser_download_url": updater.DOWNLOAD_PREFIX + "v3.0/" + updater.ASSET}]}
 
 
 class Session:
@@ -30,19 +30,19 @@ class Session:
         return Response()
 
 
-assert APP_VERSION == "2.9"
-assert updater.parse("v2.9") > updater.parse("2.8")
-assert updater.parse("2.9") == updater.parse("2.9.0")
-with patch.object(updater, "APP_VERSION", "2.8"), patch.object(updater, "is_workspace_build", return_value=False):
+assert APP_VERSION == "3.0"
+assert updater.parse("v3.0") > updater.parse("2.9")
+assert updater.parse("3.0") == updater.parse("3.0.0")
+with patch.object(updater, "APP_VERSION", "2.9"), patch.object(updater, "is_workspace_build", return_value=False):
     info = asyncio.run(updater.check(Session()))
-    assert info["available"] and info["version"] == "2.9", info
+    assert info["available"] and info["version"] == "3.0", info
 spec = (APP / "build/h3studio.spec").read_text(encoding="utf-8")
 source = spec[spec.index("_ver ="):spec.index("a = Analysis(")]
 namespace = {"APP": APP, "re": re}
 # Inspect resource construction without writing the generated file or building the app.
 source = source[:source.index("VI.write_text(")]
 exec(source, namespace)
-assert namespace["_v"] == (2, 9, 0, 0)
-assert namespace["_display_version"] == "2.9"
-assert '#define AppVersion "2.9"' in (APP / "build/h3studio.iss").read_text(encoding="utf-8")
-print("PASS: app/installer version 2.9; EXE display version 2.9; Windows numeric resource 2.9.0.0; updater recognizes v2.9 and displays 2.9.")
+assert namespace["_v"] == (3, 0, 0, 0)
+assert namespace["_display_version"] == "3.0"
+assert '#define AppVersion "3.0"' in (APP / "build/h3studio.iss").read_text(encoding="utf-8")
+print("PASS: app/installer version 3.0; EXE display version 3.0; Windows numeric resource 3.0.0.0; updater recognizes v3.0 and displays 3.0.")

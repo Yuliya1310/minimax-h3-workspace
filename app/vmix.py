@@ -119,7 +119,7 @@ async def run(ff: str, args: list, total: float, on_progress, proc_box: dict):
     return proc.returncode, "\n".join(tail[-8:])
 
 
-def build_args(ff, jobdir, clips, total_size, fps, tracks, grain, quality, no_audio, out_path):
+def build_args(ff, jobdir, clips, total_size, fps, tracks, grain, quality, no_audio, out_path, *, replace_clip_audio=False):
     """clips: dicts path, start, dur (the piece, seconds), has_audio, mute, look. tracks: dicts path, at, a, dur, vol (dB).
     Returns the ffmpeg arguments. The filter graph goes to a file, so no quoting problems."""
     W, H = total_size
@@ -138,7 +138,7 @@ def build_args(ff, jobdir, clips, total_size, fps, tracks, grain, quality, no_au
         chain += [f"trim=duration={c['dur']:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
         parts.append(f"[{i}:v]" + ",".join(chain) + f"[v{i}]")
         if not no_audio:
-            if c["has_audio"] and not c["mute"]:
+            if c["has_audio"] and not c["mute"] and not replace_clip_audio:
                 parts.append(f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={c['dur']:.3f},"
                              f"atrim=0:{c['dur']:.3f},asetpts=PTS-STARTPTS[a{i}]")
             else:

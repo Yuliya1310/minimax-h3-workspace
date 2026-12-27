@@ -59,6 +59,7 @@ def variant_files(root, v):
 # Keywords that switch on the acting skill in "auto" mode (matched as word starts, any case).
 DEFAULT_SKILL_SETTINGS = {
     "hailuo-h3": {"mode": "always", "keywords": []},
+    "ltx-2-5-director": {"mode": "off", "keywords": []},  # explicitly selected for image-to-prompt
     # picture skills: used only when the chat is set to a picture target (see IMAGE_SKILLS), never for video prompts
     "karta-personazha": {"mode": "off", "keywords": []},
     "krea-2": {"mode": "off", "keywords": []},
@@ -800,10 +801,13 @@ def system_prompt(skills_text, target, ctx):
             "- Не придумывай движений, которых на кадрах нет. Пожелания пользователя из его сообщения учти.\n"
             "Ответ: ровно один блок prompt, не длиннее 1200 знаков.")
     elif target == "icon":
+        icon_loop = ctx.get("icon_loop", True) is not False
         mode_rules = (
             "Режим приложения: АНИМИРОВАННАЯ ИКОНКА или СТИКЕР (MiniMax H3 по одной картинке, потом из видео вырезается фон). Пользователь загружает "
-            "картинку персонажа (<Picture 1>) и своими словами пишет, что персонаж должен делать. Картинка станет и ПЕРВЫМ, и ПОСЛЕДНИМ кадром видео"
-            + (f" (длина {dur:.0f} с)" if dur else "") + ": анимация зациклена. Ты пишешь мастер-промпт ровно в таком виде, как работает у пользователя:\n"
+            "картинку персонажа (<Picture 1>) и своими словами пишет, что персонаж должен делать. "
+            + ("Картинка станет и ПЕРВЫМ, и ПОСЛЕДНИМ кадром видео" if icon_loop else "Картинка станет только ПЕРВЫМ кадром видео")
+            + (f" (длина {dur:.0f} с)" if dur else "") + (": анимация зациклена." if icon_loop else ": зацикливание ВЫКЛЮЧЕНО. Не требуй возврата в исходную позу.")
+            + " Ты пишешь мастер-промпт ровно в таком виде, как работает у пользователя:\n"
             "1. Первая строка: `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` Затем пустая строка.\n"
             "2. `integrated_multimodal_description: [Shot 1]` и ОДИН связный абзац по порядку:\n"
             "   а) стиль: `<вид графики по картинке: 2D cartoon sticker / 3D cartoon mobile game character / pixel art / anime…> animation, exactly the style of <Picture 1>`; "
@@ -814,8 +818,8 @@ def system_prompt(skills_text, target, ctx):
             "   г) действие: персонаж (назови его коротко по картинке, внешность не пересказывай) делает то, что просил пользователь. Расписывай движение по секундам "
             "(`From 00:00.000 …`, `At 00:01.500 …`) ПО ВСЕЙ ДЛИНЕ клипа: движение идёт до самого конца, без долгого стояния без дела. Двигаются только названные части тела, "
             "остальное неподвижно, ноги и основание остаются на месте. Скорость плавная, мультяшные движения со squash and stretch, если стиль мультяшный;\n"
-            "   д) конец: `Then he/she/it returns to the exact pose of <Picture 1>, holding it with a slight breathing movement`, чтобы анимация зацикливалась без шва;\n"
-            "   е) последняя фраза-запрет в утвердительной форме: `All movement is smooth, no new objects appear, no scenery, no background change, no light rays, no particles, "
+            + ("   д) конец: `Then he/she/it returns to the exact pose of <Picture 1>, holding it with a slight breathing movement`, чтобы анимация зацикливалась без шва;\n" if icon_loop else "   д) конец: движение развивается естественно до последней секунды, финальная поза следует из действия; не добавляй возврат в начальную позу, обратное движение или паузу ради цикла;\n")
+            + "   е) последняя фраза-запрет в утвердительной форме: `All movement is smooth, no new objects appear, no scenery, no background change, no light rays, no particles, "
             "no camera effects, the outfit, props, fur and colors keep the same shape and color.`\n"
             "3. `overall_soundscape:` одна короткая строка со звуком действия (взмах, шаги, шелест ткани) или `N/A`.\n"
             "4. `non_diegetic_music: N/A`.\n"

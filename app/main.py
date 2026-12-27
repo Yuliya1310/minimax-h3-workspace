@@ -313,11 +313,28 @@ class ServerThread(threading.Thread):
         self.ready = threading.Event()
         self.loop = None
         self.runner = None
+        # Current theme only; no setting or user data is written.
+        self.dialog_theme = None
+
+    async def receive_dialog_theme(self, req):
+        """The local UI also reports theme through HTTP if WebView's JS bridge is unavailable."""
+        body = await req.json()
+        if not isinstance(body, dict) or not isinstance(body.get("palette"), dict):
+            raise web.HTTPBadRequest(text="Invalid palette")
+        palette = dialog_palette(body["palette"])
+        try:
+            zoom = max(.85, min(1.25, float(body.get("zoom", 1))))
+        except (TypeError, ValueError):
+            zoom = 1
+        self.dialog_theme = (palette, zoom)
+        return web.json_response({"ok": True})
 
     def run(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
-        self.runner = web.AppRunner(server.build_app())
+        app = server.build_app()
+        app.router.add_post("/api/ui/dialog-theme", self.receive_dialog_theme)
+        self.runner = web.AppRunner(app)
         self.loop.run_until_complete(self.runner.setup())
         self.loop.run_until_complete(web.TCPSite(self.runner, "127.0.0.1", self.port).start())
         self.ready.set()
@@ -388,6 +405,12 @@ class JsApi:
         import webview
         files = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
                                                 file_types=("Safetensors (*.safetensors)",))
+        return files[0] if files else None
+
+    def pick_gguf_file(self):
+        import webview
+        files = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                file_types=("GGUF (*.gguf)",))
         return files[0] if files else None
 
     def pick_folder(self, start=""):
@@ -551,7 +574,8 @@ def main():
                 if api._confirmed_restart or state["browser"]:
                     return True
                 text = "В очереди ещё есть задачи.\nЗакрыть программу?" if srv.queue_active() else "Вы действительно хотите выйти?"
-                return confirm_queue_close(api._window.native, text, api._dialog_palette, api._dialog_zoom)
+                palette, zoom = srv.dialog_theme or (api._dialog_palette, api._dialog_zoom)
+                return confirm_queue_close(api._window.native, text, palette, zoom)
 
             api._window.events.closing += guard_close
         try:

@@ -6,6 +6,17 @@ when users send new errors: (regex, what happened, what to do)."""
 import re
 
 RULES = [
+    (r"(ComfyUILTX25MSR|reference_slot_embedding).*(not found|missing|unexpected|attribute|not in|error)|missing_node_type.*ComfyUILTX25MSR",
+     "Ноды MSR для независимых референсов LTX 2.5 отсутствуют или не соответствуют версии LoRA.",
+     "В LTX → «Модели и файлы» установите ноды MSR, проверьте файл MSR V2 и перезапустите свой ComfyUI. Не заменяйте PyTorch и веса других моделей."),
+    (r"No module named ['\"]gguf['\"]|UnetLoaderGGUF.*(not found|missing|unknown)",
+     "Для профиля GGUF не загружен необходимый компонент.",
+     "В LTX → «Модели и файлы» нажмите «Установить ноды» для ComfyUI-GGUF. Если приложение попросит закрыть ComfyUI, закройте только его, повторите установку и запустите снова."),
+
+    (r"QuantizedTensor.*has no attribute.*optimize_for_gem[vm]",
+     "Компоненты движка ComfyUI и библиотеки квантования INT8 несовместимы. Это не признак повреждения или отсутствия весов.",
+     "Откройте «Настройки» → «Движок» → «Проверить библиотеки INT8», затем нажмите «Исправить библиотеки INT8». Модели и PyTorch не меняются. Если проверка не может определить совместимые версии, пришлите отчёт разработчику."),
+
     (r"Torch not compiled with CUDA",
      "В ComfyUI стоит PyTorch без поддержки видеокарты (так бывает после обновления).",
      "Откройте «Настройки» → «Движок» → «Починить видеокарту (PyTorch)» или нажмите такую же кнопку на главном экране. Нужен интернет, модели не затрагиваются."),

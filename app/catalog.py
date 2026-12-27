@@ -34,9 +34,35 @@ NODE_PACKS = [
      "commit": "efbe83f69ffa97a251a575ce42edc7bf8005da0c"},
 ]
 
+LTX_NODE_PACK = {"name": "ComfyUI-GGUF", "repo": "city96/ComfyUI-GGUF",
+                 "commit": "6ea2651e7df66d7585f6ffee804b20e92fb38b8a", "ltx_safe": True,
+                 "required_files": ("__init__.py","nodes.py","ops.py")}
+# Verified against the installed and successfully rendered MSR V2 1.2.2 on 26.12.2026.
+LTX_MSR_NODE_PACK = {"name":"ComfyUI-LTX2.5-MSR","repo":"liconstudio/ComfyUI-LTX2.5-MSR",
+    "commit":"03061c18f8a79d26f3c63931dd8e28f5e5d872a6","ltx_safe":True,
+    "required_files":("__init__.py","nodes.py","pyproject.toml"),
+    "sha_files":{
+        "__init__.py":"4c0f96b0f0006df5a559d09d44b8d521a32d7992383223310b5ba2a3f88e3e42",
+        "nodes.py":"7565271749e8aedbd7b3cc4840f951f94b60ef893930d9ca12406498d2af6aa0",
+        "pyproject.toml":"f481dd9c3bc1c064ed44538edd62eec712461b5182a299fb59099b77e4ba020b",
+        "LICENSE":"cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "README.md":"c5d873e8708d14ffd0a0e689c7c8f61c24688db0f975419079677414216ca4ad",
+        "LTX2.5-MSR-sample-workflow-V2.json":"66741f1467392d8c46cf1ad5603efe373b6c116221ada89efa715b73b8726ea5",
+        "README-AVref.md":"e56a0d64b144b12efa94dad20f3700a84ea4c521ab2ebaa585f0b48423fc7989"
+    }}
+
+
+def node_packs_for(modes=None):
+    selected = set(modes or ())
+    if selected == {"ltx"}: return [LTX_NODE_PACK,LTX_MSR_NODE_PACK]
+    return NODE_PACKS + ([LTX_NODE_PACK,LTX_MSR_NODE_PACK] if "ltx" in selected else [])
+
 # What each mode needs from custom nodes: checked in a user's own ComfyUI (a new install gets them by itself).
 # `classes` are node names ComfyUI must know; `optional` ones only switch a feature on.
 NODE_CHECKS = [
+    {"pack": "ComfyUI-GGUF", "classes": ["UnetLoaderGGUF"], "modes": ["ltx"],
+     "optional": False, "why": "LTX 2.5: загрузчик облегчённых GGUF Q2/Q4"},
+    {"pack":"ComfyUI-LTX2.5-MSR","classes":["ComfyUILTX25MSRICLoRALoader","ComfyUILTX25MSRMultiReferenceGuide"],"modes":["ltx"],"optional":False,"why":"LTX 2.5: отдельные изображения персонажей, предметов и локаций"},
     {"pack": "ComfyUI-H3-NativeAudioLock", "classes": ["MiniMaxH3NativeAudioLock"], "modes": ["lipsync"],
      "optional": False, "why": "точный липсинг под ваше аудио"},
     {"pack": "Comfyui_Minimax_h3_latent_Upscaler", "classes": ["MinimaxH3LatentUpscaler3D"], "modes": ["lipsync", "action"],
@@ -55,7 +81,7 @@ NODE_CHECKS = [
 
 
 def node_repo(pack):
-    return next(p["repo"] for p in NODE_PACKS if p["name"] == pack)
+    return next(p["repo"] for p in NODE_PACKS + [LTX_NODE_PACK,LTX_MSR_NODE_PACK] if p["name"] == pack)
 
 
 HF = "https://huggingface.co/{repo}/resolve/main/{path}"
@@ -80,6 +106,18 @@ FILE_ALIASES = {
 FLUX2_FULL_VAE = _m("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors", 0.34, "vae", sub=IMG_SUB)
 
 VARIANTS = {
+    "ltx_dit_q2": {"default": _m("unsloth/LTX-2.5-GGUF", "distilled/ltx-2.5-22b-distilled-UD-Q2_K_XL.gguf", 9.500270976, "diffusion_models", sub="LTX 2.5")},
+    "ltx_dit_q4": {"default": _m("unsloth/LTX-2.5-GGUF", "distilled/ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf", 14.00023488, "diffusion_models", sub="LTX 2.5")},
+    "ltx_dit_int8": {"default": {**_m("Lightricks/LTX-2.5", "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors", 21.504034224, "diffusion_models", sub="LTX 2.5"), "gated": True}},
+    "ltx_dit_bf16": {"default": {**_m("Lightricks/LTX-2.5", "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors", 42.018190584, "diffusion_models", sub="LTX 2.5"), "gated": True}},
+    "ltx_text": {"default": {**_m("Lightricks/LTX-2.5", "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors", 15.372969374, "text_encoders", sub="LTX 2.5"), "gated": True}},
+    "ltx_vae_diff": {"default": {**_m("Lightricks/LTX-2.5", "vae/ltx-2.5-video-vae-bf16.safetensors", 1.472223346, "vae", sub="LTX 2.5"), "gated": True}},
+    "ltx_vae_conv": {"default": {**_m("Lightricks/LTX-2.5", "vae/ltx-2.5-video-vae-conv-bf16.safetensors", 1.452269922, "vae", sub="LTX 2.5"), "gated": True}},
+    "ltx_audio": {"default": {**_m("Lightricks/LTX-2.5", "vae/ltx-2.5-audio-vae-bf16.safetensors", 0.36486654, "vae", sub="LTX 2.5"), "gated": True}},
+    "ltx_spatial": {"default": {**_m("Lightricks/LTX-2.5", "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors", 0.995778752, "latent_upscale_models", sub="LTX 2.5"), "gated": True}},
+    "ltx_msr": {"default": _m("LiconStudio/LTX-2.5-Multiple-Subject-Reference", "LTX-2.5-Licon-MSR-V2.safetensors", 2.215094328, "loras", sub="LTX 2.5")},
+    "ltx_ingredients": {"default": {**_m("Lightricks/LTX-2.5-22b-IC-LoRA-Ingredients", "ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors", 1.308787472, "loras", sub="LTX 2.5"), "gated": True}},
+    "ltx_enhancer": {"default": _m("Comfy-Org/gemma-4", "text_encoders/gemma4_e2b_it_int8_convrot.safetensors", 5.199997904, "text_encoders", sub="LTX 2.5")},
     "ideogram_unet": {
         "int8": {**_m("ideogram-ai/Ideogram-4.6-dev-Comfy", "diffusion_models/ideogram_4.6_int8_convrot.safetensors", 9.588217306, "diffusion_models", sub="Ideogram 4.6"), "gated": True},
     },
@@ -279,6 +317,8 @@ ROLE_MARKS = {
 
 def looks_right(role, filename):
     """False only when the role has a name rule and the file name breaks it."""
+    if role.startswith('ltx_'):
+        return filename.replace(chr(92), '/').rsplit('/',1)[-1] in {v['file'] for v in VARIANTS.get(role,{}).values()}
     marks = ROLE_MARKS.get(role)
     n = filename.replace("/", "\\").split("\\")[-1].lower()
     return not marks or any(m in n for m in marks)
@@ -335,6 +375,18 @@ def is_action_dmad(name):
     return base in ACTION_DMAD_FILES
 
 ROLE_TITLES = {
+    "ltx_dit_q2": "Основная модель · GGUF Q2_K_XL",
+    "ltx_dit_q4": "Основная модель · GGUF Q4_K_XL",
+    "ltx_dit_int8": "Основная модель · INT8 ConvRot",
+    "ltx_dit_bf16": "Основная модель · BF16",
+    "ltx_text": "Gemma 4 12B · текстовый энкодер LTX",
+    "ltx_vae_diff": "DiffVAE · высокое качество",
+    "ltx_vae_conv": "Conv VAE · скорость",
+    "ltx_audio": "Audio VAE · звуковая дорожка",
+    "ltx_spatial": "Пространственный апскейлер ×2",
+    "ltx_enhancer": "Gemma E2B · Prompt Enhancer",
+    "ltx_msr": "MSR V2 · независимые референсы LTX 2.5",
+    "ltx_ingredients": "IC-LoRA Ingredients · LTX 2.5",
     "fast_unet": "Основная модель — Image-to-Video (FastH3)",
     "lipsync_unet": "Основная модель — Lipsync (Singularity)",
     "text_encoder": "Текстовый энкодер (Qwen3-VL 32B)",
@@ -378,7 +430,7 @@ ROLE_TITLES = {
     "moss_edit_lora": "LoRA правки для MOSS-Image (Edit)",
 }
 
-MODE_TITLES = {"video": "Image-to-Video", "lipsync": "Lipsync", "refs": "Референсы", "actor": "Актёрская игра", "swap": "Замена персонажа", "action": "Экшн-видео",
+MODE_TITLES = {"ltx": "LTX 2.5", "video": "Image-to-Video", "lipsync": "Lipsync", "refs": "Референсы", "actor": "Актёрская игра", "swap": "Замена персонажа", "action": "Экшн-видео",
                "krea": "Изображение по тексту", "kreareal": "Изображение: реализм", "qwen": "Правка изображения", "flux": "Правка изображения: FLUX.2 (можно в коммерцию)",
                "h3img": "Изображения MiniMax H3 Image (по тексту и по референсам)", "moss": "Изображения MOSS-Image (по тексту и правка, можно в коммерцию)",
                "ideogram": "Ideogram 4.6 Dev (по тексту)",
@@ -386,6 +438,8 @@ MODE_TITLES = {"video": "Image-to-Video", "lipsync": "Lipsync", "refs": "Реф�
 
 # Which roles each mode needs.
 MODE_ROLES = {
+    # LTX has profile-dependent, partly gated weights. Select and install them in its own card.
+    "ltx": [],
     "video": ["fast_unet", "text_encoder", "video_vae", "audio_vae"],
     "lipsync": ["lipsync_unet", "text_encoder", "video_vae", "audio_vae", "ref2v_turbo_lora", "upscaler"],
     "refs": ["lipsync_unet", "text_encoder", "video_vae", "audio_vae", "ref2v_turbo_lora"],
@@ -427,7 +481,7 @@ MODE_OPTIONAL = {
 ALL_ROLES = list(VARIANTS)
 
 # The user's original files, for connecting to an existing ComfyUI that already has them.
-DEFAULT_CHOICE = {"fast_unet": "int8", "lipsync_unet": "full", "text_encoder": "nvfp4", "video_vae": "int8",
+DEFAULT_CHOICE = {"ltx_dit_q2": "default", "ltx_dit_q4": "default", "ltx_dit_int8": "default", "ltx_dit_bf16": "default", "ltx_text": "default", "ltx_vae_diff": "default", "ltx_vae_conv": "default", "ltx_audio": "default", "ltx_spatial": "default", "ltx_ingredients": "default", "ltx_msr": "default", "ltx_enhancer": "default", "fast_unet": "int8", "lipsync_unet": "full", "text_encoder": "nvfp4", "video_vae": "int8",
                   "audio_vae": "fp32", "ref2v_turbo_lora": "bf16", "upscaler": "bf16", "preview": "taeh3",
                   "action_unet": "int8", "speed_slider_lora": "v1.1", "action_upscaler": "lms", "vocal_model": "fp16",
                   "realism_lora": "v1", "motion_repair_lora": "v1", "pika_lora": "hd8", "swap_lora": "v15", "sla_lora": "bf16",
@@ -459,7 +513,10 @@ def recommended_profile(hw):
 
 
 def roles_for(modes, optional=True):
-    roles = {r for m in modes for r in MODE_ROLES[m]} | {"preview"}
+    modes = list(modes)
+    roles = {r for m in modes for r in MODE_ROLES[m]}
+    if any(m != "ltx" for m in modes):
+        roles.add("preview") # no MiniMax preview weights for LTX-only installs
     if optional:
         roles |= {r for m in modes for r in MODE_OPTIONAL.get(m, [])}
     return [r for r in ALL_ROLES if r in roles]
@@ -546,7 +603,7 @@ def compat_notes(mode, role, filename, compute_cap=0.0):
     """Plain-language notes about an own model file picked for `role` in `mode`: [(level, text)], level is bad / warn / info."""
     n = filename.replace("/", "\\").split("\\")[-1].lower()
     notes = []
-    if n.endswith(".gguf"):
+    if n.endswith(".gguf") and not (role.startswith("ltx_dit_") and looks_right(role,filename)):
         notes.append(("bad", "Файл в формате GGUF: наши сценарии грузят обычные .safetensors, такой файл не заработает."))
     if "nvfp4" in n and compute_cap and compute_cap < 10:
         notes.append(("warn", f"Формат nvfp4 рассчитан на видеокарты RTX 50-й серии. На вашей (compute {compute_cap}) он может не запуститься или дать ошибку."))

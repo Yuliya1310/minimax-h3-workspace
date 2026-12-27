@@ -65,14 +65,14 @@ with sync_playwright() as p:
     page.evaluate("montageSetProject({id:'other-project',name:'Other'})");expect(actions).to_be_hidden()
     page.evaluate('montageSetProject(null)');expect(root.locator('.mt-res')).to_have_attribute('src','/sample-joined-up.mp4')
     # Three clearly separate actions; none of the upscale controls is in color correction.
-    expect(root.locator('.mt-up-actions .btn')).to_have_count(3)
+    expect(root.locator('.mt-up-grid .btn')).to_have_count(3)
     expect(root.locator('.mt-props .mt-upgo,.mt-props .mt-up-selected,.mt-props .mt-iup')).to_have_count(0)
     # Batch processes one clip at a time, with the exact chosen settings.
     root.locator('.mt-upgo').click();expect(dlg.locator('h3')).to_have_text('Увеличить все клипы по очереди')
     dlg.locator('[data-t=seed]').click();dlg.locator('[data-p=seed] .up-s[data-k="1.5"]').click();expect(dlg).to_be_hidden()
     page.wait_for_timeout(300);assert submitted[-1]['id']=='clip-a' and submitted[-1]['scale']=='1.5';n=len(submitted)
     page.wait_for_timeout(250);assert len(submitted)==n,'submitted multiple simultaneous clips'
-    first=item('clip-a-up','upscale','clip-a');initial.append(first);event('done',item=first)
+    first=item('clip-a-up','upscale','clip-a');first['res']='96×72';initial.append(first);event('done',item=first)
     page.wait_for_timeout(650);assert len(submitted)==n+1 and submitted[-1]['id']=='clip-b',submitted
     # Stop during second clip: first stays saved and resume skips it.
     root.locator('.mt-upgo').click();assert interrupts[-1]['prompt_id']=='test-'+str(len(submitted));event('interrupted')
@@ -80,16 +80,39 @@ with sync_playwright() as p:
     expect(root.locator('.mt-upgo')).to_be_enabled()
     root.locator('.mt-upgo').click();dlg.locator('[data-t=seed]').click();dlg.locator('[data-p=seed] .up-s[data-k="1.5"]').click();expect(dlg).to_be_hidden()
     page.wait_for_timeout(300);assert len(submitted)==n+2 and submitted[-1]['id']=='clip-b',submitted
-    second=item('clip-b-up','upscale','clip-b');initial.append(second);event('done',item=second)
+    second=item('clip-b-up','upscale','clip-b');second['res']='96×72';initial.append(second);event('done',item=second)
     page.wait_for_timeout(650);assert len(joins)==1,joins
     for key in ('["clip-a-up","clip-b-up"]','[0.3,0.4]','[0.1,0]','[true,false]'): assert key in joins[0],(key,joins[0])
+    # Even if the automatic join fails, the timeline already contains the enlarged clips.
+    assert page.evaluate("JSON.parse(localStorage.getItem('h3-mt-state')).ids")==['clip-a-up','clip-b-up']
     batch=item('joined-batch');initial.append(batch);page.evaluate('(m)=>{qHandle(m);promptHandlers.get(m.prompt_id)?.(m)}',{'type':'done','prompt_id':'batch-join','item':batch})
     expect(root.locator('.mt-res')).to_have_attribute('src','/sample-joined-batch.mp4');expect(root.locator('.mt-item')).to_have_count(2)
-    assert page.evaluate("JSON.parse(localStorage.getItem('h3-mt-state')).ids")==['clip-a','clip-b']
+    assert page.evaluate("JSON.parse(localStorage.getItem('h3-mt-state')).ids")==['clip-a-up','clip-b-up']
+    expect(root.locator('.mt-item video').first).to_have_attribute('src','/sample-clip-a-up.mp4#t=0.60')
+    expect(root.locator('.mt-item .mt-ok')).to_have_count(2)
+    # Normal export after batch must use the actual enlarged media, not the originals.
+    root.locator('.mt-go').click();expect(page.locator('#mtSaveDlg')).to_be_visible()
+    page.locator('#mtSaveDlg [data-y]').click();page.wait_for_timeout(400)
+    assert len(joins)==2 and '["clip-a-up","clip-b-up"]' in joins[-1],joins
+    assert '[0.3,0.4]' in joins[-1] and '[0.1,0]' in joins[-1] and '[true,false]' in joins[-1]
+    next_batch=item('joined-saved');initial.append(next_batch);page.evaluate('(m)=>{qHandle(m);promptHandlers.get(m.prompt_id)?.(m)}',{'type':'done','prompt_id':'batch-join','item':next_batch})
+    expect(root.locator('.mt-res')).to_have_attribute('src','/sample-joined-saved.mp4')
+    page.reload(wait_until='domcontentloaded');page.wait_for_timeout(3500);page.evaluate("goTo('montage');mtRestoreResult()")
+    expect(root.locator('.mt-item video').first).to_have_attribute('src','/sample-clip-a-up.mp4#t=0.60')
+    expect(root.locator('.mt-item .mt-ok')).to_have_count(2)
+    # Recover already-generated files from an old build, no new upscale job.
+    page.evaluate("""() => {let st=JSON.parse(localStorage.getItem('h3-mt-state'));st.ids=['clip-a','clip-b'];localStorage.setItem('h3-mt-state',JSON.stringify(st));let pipe=JSON.parse(localStorage.getItem('h3-mt-pipe'));delete pipe.applied;localStorage.setItem('h3-mt-pipe',JSON.stringify(pipe));}""")
+    page.reload(wait_until='domcontentloaded');page.wait_for_timeout(3500);page.evaluate("goTo('montage');mtRestoreResult()")
+    expect(root.locator('#mtApplyUpscaled')).to_be_visible()
+    count=len(submitted);root.locator('#mtApplyUpscaled').click()
+    expect(root.locator('.mt-item video').first).to_have_attribute('src','/sample-clip-a-up.mp4#t=0.60')
+    expect(root.locator('#mtApplyUpscaled')).to_be_hidden()
+    assert len(submitted)==count
+
     # Alternate models are really passed through when chosen for the batch; they do not reuse a SeedVR2 cache.
     for engine in ('relay','dlss'):
         root.locator('.mt-upgo').click();expect(dlg).to_be_visible();dlg.locator('[data-t='+engine+']').click();dlg.locator('[data-e='+engine+']').click();expect(dlg).to_be_hidden();page.wait_for_timeout(300)
-        assert submitted[-1]['id']=='clip-a' and submitted[-1]['engine']==engine,submitted[-1]
+        assert submitted[-1]['id']=='clip-a-up' and submitted[-1]['engine']==engine,submitted[-1]
         if engine=='dlss':assert submitted[-1]['dlss']['upscaling_mode']=='1.5x (Quality)'
         event('error',message='test error');expect(root.locator('.mt-upgo')).to_be_enabled()
     # Snapshot the separate three-button block at a narrow central column.

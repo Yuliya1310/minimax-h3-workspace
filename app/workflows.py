@@ -2567,6 +2567,12 @@ def icons_api_graph(base, o):
     if o["mode"] == "image":
         put("114", "image", o["image"])
         put("105:104", "prompt", o["prompt"])
+        # FL2VA supports an optional last frame. With cycle disabled, keep only
+        # the opening image; do not make the model spend time returning to it.
+        # Telegram retains its established looping workflow.
+        if not o.get("loop", True) and not o.get("telegram"):
+            g["105:104"]["inputs"].pop("last_frame", None)
+
         put("105:111", "value", float(o["seconds"]))
         put("105:15", "noise_seed", int(o["seed"]))
         put("105:125", "value", o.get("steps", 6))

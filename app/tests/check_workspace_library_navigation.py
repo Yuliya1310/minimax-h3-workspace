@@ -26,7 +26,7 @@ with sync_playwright() as p:
     page.add_script_tag(content='''
         const $ = (s, root = document) => root.querySelector(s);
         const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-        let LIB = [], workspaceLibraryProjects = [], libProject = '', currentLibProject = null, libReturnView = '', libReturnCloud = false, libFilter = 'all';
+        let LIB = [], workspaceLibraryProjects = [], libProject = '', currentLibProject = null, libReturnView = '', libReturnLtxMode = '', libReturnCloud = false, libFilter = 'all';
         const RHV = {on:false}, RHL = {on:false}, RHI = {on:false};
         function goTo(view) { $(`.nav[data-view="${view}"]`).click(); }
         function setLibraryProject(id) { libProject = id; renderLib(); }
@@ -65,7 +65,7 @@ with sync_playwright() as p:
     expect(page.locator('#libProject')).to_have_value('intro')
     # All video and image workspaces share the same project-aware navigation.
     for mode in ['lipsync', 'refs', 'actor', 'swap', 'action', 'actionsc', 'clip', 'accelerated',
-                 'rhlong', 'rhclip', 'rhrefs', 'rhaction', 'rhactionsc', 'krea', 'qwen', 'inpaint']:
+                 'rhlong', 'rhclip', 'rhrefs', 'rhaction', 'rhactionsc', 'krea', 'qwen', 'inpaint', 'ltx']:
         page.evaluate('''mode => {
             const nav = document.createElement('button'); nav.className = 'nav'; nav.dataset.view = mode;
             const view = document.createElement('section'); view.className = 'view'; view.id = 'view-' + mode;
@@ -76,6 +76,9 @@ with sync_playwright() as p:
         page.evaluate('mode => goTo(mode)', mode)
         page.get_by_text('Library', exact=True).click()
         expect(page.locator('#libProject')).to_have_value(mode)
+    assert page.evaluate('libReturnLtxMode') == 'i2v'
+    page.evaluate("$('#view-ltx')._ltxVariant='ingredients'; setWorkspaceLibrary({id:'refs',name:'Refs'},'ltx')")
+    assert page.evaluate('libReturnLtxMode') == 'ingredients'
     page.evaluate("workspaceLibraryProjects = [{id:'savedEmpty', name:'Saved empty project'}]; renderLib()")
     expect(page.locator('#libProject option[value="savedEmpty"]')).to_have_text('Saved empty project')
     for filter_name in ['all', 'images', 'videos', 'fav', 'trash']:

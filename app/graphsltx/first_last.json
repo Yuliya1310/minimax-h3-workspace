@@ -1,0 +1,367 @@
+{
+  "first": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": ""
+    }
+  },
+  "last": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": ""
+    }
+  },
+  "first_resize": {
+    "class_type": "ResizeImageMaskNode",
+    "inputs": {
+      "input": [
+        "first",
+        0
+      ],
+      "resize_type": "scale dimensions",
+      "scale_method": "nearest-exact",
+      "resize_type.width": 1280,
+      "resize_type.height": 704,
+      "resize_type.crop": "center"
+    }
+  },
+  "first_pre": {
+    "class_type": "LTXVPreprocess",
+    "inputs": {
+      "image": [
+        "first_resize",
+        0
+      ],
+      "img_compression": 18
+    }
+  },
+  "last_resize": {
+    "class_type": "ResizeImageMaskNode",
+    "inputs": {
+      "input": [
+        "last",
+        0
+      ],
+      "resize_type": "scale dimensions",
+      "scale_method": "nearest-exact",
+      "resize_type.width": 1280,
+      "resize_type.height": 704,
+      "resize_type.crop": "center"
+    }
+  },
+  "last_pre": {
+    "class_type": "LTXVPreprocess",
+    "inputs": {
+      "image": [
+        "last_resize",
+        0
+      ],
+      "img_compression": 18
+    }
+  },
+  "398:384": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "",
+      "weight_dtype": "default"
+    }
+  },
+  "text": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "",
+      "type": "ltxv",
+      "device": "default"
+    }
+  },
+  "vae": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": ""
+    }
+  },
+  "audio_vae": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": ""
+    }
+  },
+  "prompt": {
+    "class_type": "PrimitiveStringMultiline",
+    "inputs": {
+      "value": ""
+    }
+  },
+  "positive": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "text",
+        0
+      ],
+      "text": [
+        "prompt",
+        0
+      ]
+    }
+  },
+  "negative": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "text",
+        0
+      ],
+      "text": ""
+    }
+  },
+  "cond": {
+    "class_type": "LTXVConditioning",
+    "inputs": {
+      "positive": [
+        "positive",
+        0
+      ],
+      "negative": [
+        "negative",
+        0
+      ],
+      "frame_rate": 24
+    }
+  },
+  "video_latent": {
+    "class_type": "EmptyLTXVLatentVideo",
+    "inputs": {
+      "width": 1280,
+      "height": 704,
+      "length": 121,
+      "batch_size": 1
+    }
+  },
+  "audio_latent": {
+    "class_type": "LTXVEmptyLatentAudio",
+    "inputs": {
+      "audio_vae": [
+        "audio_vae",
+        0
+      ],
+      "frames_number": 121,
+      "frame_rate": 24,
+      "batch_size": 1
+    }
+  },
+  "start_guide": {
+    "class_type": "LTXVAddGuide",
+    "inputs": {
+      "positive": [
+        "cond",
+        0
+      ],
+      "negative": [
+        "cond",
+        1
+      ],
+      "vae": [
+        "vae",
+        0
+      ],
+      "latent": [
+        "video_latent",
+        0
+      ],
+      "image": [
+        "first_pre",
+        0
+      ],
+      "frame_idx": 0,
+      "strength": 0.7
+    }
+  },
+  "end_guide": {
+    "class_type": "LTXVAddGuide",
+    "inputs": {
+      "positive": [
+        "start_guide",
+        0
+      ],
+      "negative": [
+        "start_guide",
+        1
+      ],
+      "vae": [
+        "vae",
+        0
+      ],
+      "latent": [
+        "start_guide",
+        2
+      ],
+      "image": [
+        "last_pre",
+        0
+      ],
+      "frame_idx": -1,
+      "strength": 0.7
+    }
+  },
+  "joint": {
+    "class_type": "LTXVConcatAVLatent",
+    "inputs": {
+      "video_latent": [
+        "end_guide",
+        2
+      ],
+      "audio_latent": [
+        "audio_latent",
+        0
+      ]
+    }
+  },
+  "noise": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 1
+    }
+  },
+  "sampler": {
+    "class_type": "SamplerEulerAncestral",
+    "inputs": {
+      "eta": 0,
+      "s_noise": 1
+    }
+  },
+  "sigmas": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+    }
+  },
+  "guider": {
+    "class_type": "LTXVDualCFGGuider",
+    "inputs": {
+      "model": [
+        "398:384",
+        0
+      ],
+      "positive": [
+        "end_guide",
+        0
+      ],
+      "negative": [
+        "end_guide",
+        1
+      ],
+      "video_cfg": 1,
+      "audio_cfg": 1
+    }
+  },
+  "sample": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "noise",
+        0
+      ],
+      "guider": [
+        "guider",
+        0
+      ],
+      "sampler": [
+        "sampler",
+        0
+      ],
+      "sigmas": [
+        "sigmas",
+        0
+      ],
+      "latent_image": [
+        "joint",
+        0
+      ]
+    }
+  },
+  "separate": {
+    "class_type": "LTXVSeparateAVLatent",
+    "inputs": {
+      "av_latent": [
+        "sample",
+        1
+      ]
+    }
+  },
+  "crop_guides": {
+    "class_type": "LTXVCropGuides",
+    "inputs": {
+      "positive": [
+        "end_guide",
+        0
+      ],
+      "negative": [
+        "end_guide",
+        1
+      ],
+      "latent": [
+        "separate",
+        0
+      ]
+    }
+  },
+  "decode": {
+    "class_type": "VAEDecodeTiled",
+    "inputs": {
+      "samples": [
+        "crop_guides",
+        2
+      ],
+      "vae": [
+        "vae",
+        0
+      ],
+      "tile_size": 512,
+      "overlap": 64,
+      "temporal_size": 64,
+      "temporal_overlap": 16
+    }
+  },
+  "audio_decode": {
+    "class_type": "LTXVAudioVAEDecode",
+    "inputs": {
+      "samples": [
+        "separate",
+        1
+      ],
+      "audio_vae": [
+        "audio_vae",
+        0
+      ]
+    }
+  },
+  "video": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "decode",
+        0
+      ],
+      "audio": [
+        "audio_decode",
+        0
+      ],
+      "fps": 24,
+      "bit_depth": 8
+    }
+  },
+  "save": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "video",
+        0
+      ],
+      "filename_prefix": "H3Workspace/LTX25",
+      "format": "mp4",
+      "format.codec": "h264",
+      "codec": "h264"
+    }
+  }
+}

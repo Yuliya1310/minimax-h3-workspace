@@ -50,7 +50,7 @@ a = Analysis(
     hiddenimports=["webview.platforms.edgechromium", "webview.platforms.winforms", "clr", "certifi"],
     excludes=["tkinter", "matplotlib", "PIL", "pandas", "scipy", "IPython"],
 )
-a.datas += [("ui/accelerated.js", str(APP / "ui" / "accelerated.js"), "DATA")]
+a.datas += [("ui/accelerated.js", str(APP / "ui" / "accelerated.js"), "DATA"), ("ui/ltx.js", str(APP / "ui" / "ltx.js"), "DATA"), ("graphsltx/distilled.json", str(APP / "graphsltx" / "distilled.json"), "DATA"), ("graphsltx/first_last.json", str(APP / "graphsltx" / "first_last.json"), "DATA"), ("graphsltx/ingredients.json", str(APP / "graphsltx" / "ingredients.json"), "DATA")]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [],

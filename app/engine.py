@@ -7,6 +7,9 @@ Two engine modes are stored in data/config.json:
 
 import asyncio
 import ctypes
+import hashlib
+import tempfile
+import stat
 import json
 import os
 import re
@@ -335,14 +338,18 @@ class Installer:
         await self.step("comfy", "done", label="ComfyUI установлен")
         return root
 
-    async def install_nodes(self, comfy_root):
-        disable_duplicate_packs(comfy_root / "ComfyUI" / "custom_nodes")
+    async def install_nodes(self, comfy_root, modes=None):
+        packs = catalog.node_packs_for(modes)
+        if set(modes or ()) != {"ltx"}:
+            disable_duplicate_packs(comfy_root / "ComfyUI" / "custom_nodes")
         nodes_dir = comfy_root / "ComfyUI" / "custom_nodes"
-        for i, pack in enumerate(catalog.NODE_PACKS):
+        for i, pack in enumerate(packs):
             target = nodes_dir / pack["name"]
             label = f'Ноды: {pack["name"]}'
-            await self.step("nodes", "progress", label=label, done=i, total=len(catalog.NODE_PACKS))
-            if target.exists():
+            await self.step("nodes", "progress", label=label, done=i, total=len(packs))
+            if node_pack_present(nodes_dir,pack):
+                if pack["name"]=="ComfyUI-GGUF":
+                    await ensure_ltx_gguf(comfy_root/"python_embeded"/"python.exe",local_env(comfy_root))
                 continue
             urls = (f'https://github.com/{pack["repo"]}/archive/{pack["commit"]}.zip',
                     f'https://codeload.github.com/{pack["repo"]}/zip/{pack["commit"]}')  # second address: some networks block only one
@@ -356,6 +363,11 @@ class Installer:
                         raise
                     await self.step("nodes", "progress", label=f"{label} — {str(e)[-120:]}; пробуем другой адрес…")
                     await asyncio.sleep(5)
+            if pack.get("ltx_safe"):
+                await asyncio.to_thread(extract_ltx_node_pack,zpath,nodes_dir,pack)
+                zpath.unlink(missing_ok=True)
+                if pack["name"]=="ComfyUI-GGUF":await ensure_ltx_gguf(comfy_root/"python_embeded"/"python.exe",local_env(comfy_root))
+                continue
             with zipfile.ZipFile(zpath) as z:
                 top = z.namelist()[0].split("/")[0]
                 z.extractall(nodes_dir)
@@ -370,6 +382,8 @@ class Installer:
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                     creationflags=CREATE_NO_WINDOW, env=local_env(comfy_root))
                 await proc.wait()
+                if pack["name"]=="ComfyUI-GGUF" and proc.returncode!=0:
+                    raise RuntimeError("Не удалось установить зависимости ComfyUI-GGUF в Python встроенного ComfyUI.")
         await self.step("nodes", "done", label="Ноды установлены")
 
     @staticmethod
@@ -424,6 +438,68 @@ class Installer:
             done_before += m["size"]
         await self.step("models", "done", label="Все модели на месте")
 
+
+def ltx_pack_folder(nodes_dir,pack):
+    base=Path(nodes_dir)/pack["name"]
+    return next((p for p in (base,*(base.with_name(base.name+x) for x in ("-main","-master","-"+pack["commit"],"-"+pack["commit"][:7]))) if p.is_dir()),None)
+
+def node_pack_present(nodes_dir,pack):
+    if pack.get("ltx_safe"):
+        folder=ltx_pack_folder(nodes_dir,pack)
+        return bool(folder and all((folder/name).is_file() for name in pack["required_files"]))
+    return (Path(nodes_dir)/pack["name"]).exists()
+
+def extract_ltx_node_pack(archive,nodes_dir,pack):
+    """Allowlisted, fixed-commit archive. Never overlay or delete an existing pack."""
+    nodes_dir=Path(nodes_dir).resolve()
+    if not nodes_dir.is_dir():raise RuntimeError("Папка custom_nodes не найдена.")
+    existing=ltx_pack_folder(nodes_dir,pack)
+    if existing:raise RuntimeError(f"Папка {existing} уже существует. Не перезаписываем её. Если она неполная, переименуйте её в .disabled и повторите.")
+    target=nodes_dir/pack["name"]
+    if target.exists():raise RuntimeError(f"Путь уже занят: {target}")
+    with tempfile.TemporaryDirectory(prefix="h3_ltx_nodes_",dir=nodes_dir.parent) as tmp:
+        stage=Path(tmp)/"pack";stage.mkdir()
+        with zipfile.ZipFile(archive) as z:
+            files={};total=0
+            for info in z.infolist():
+                if info.is_dir():continue
+                name=info.filename
+                parts=name.split("/")
+                if len(parts)<2 or "\\" in name or any(x in ("","..",".") or ":" in x for x in parts) or not parts[0].endswith("-"+pack["commit"]) or stat.S_ISLNK(info.external_attr>>16):
+                    raise RuntimeError("Архив нод содержит недопустимый путь.")
+                rel="/".join(parts[1:])
+                if rel in files:raise RuntimeError("Дублированный файл в архиве нод.")
+                total+=info.file_size
+                if total>64*1024**2:raise RuntimeError("Архив нод слишком большой.")
+                files[rel]=info
+            sha=pack.get("sha_files")
+            selected=sha.keys() if sha else files.keys()
+            for name in selected:
+                if name not in files:raise RuntimeError("В архиве нет "+name)
+                data=z.read(files[name])
+                if sha and hashlib.sha256(data).hexdigest()!=sha[name]:raise RuntimeError("Контрольная сумма ноды не совпала: "+name)
+                out=stage.joinpath(*name.split("/"));out.parent.mkdir(parents=True,exist_ok=True);out.write_bytes(data)
+        if not all((stage/name).is_file() for name in pack["required_files"]):raise RuntimeError("Архив ноды неполный.")
+        if ltx_pack_folder(nodes_dir,pack) or target.exists():raise RuntimeError("Папка ноды появилась во время загрузки.")
+        stage.rename(target)
+    return target
+
+async def gguf_dependency_ok(py,env):
+    proc=await asyncio.create_subprocess_exec(str(py),"-s","-c","import importlib.metadata as m; v=m.version('gguf'); print(v)",stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,creationflags=CREATE_NO_WINDOW,env=env,cwd=tempfile.gettempdir())
+    try:out,_=await asyncio.wait_for(proc.communicate(),30)
+    except asyncio.TimeoutError:
+        proc.kill();await proc.wait();return False
+    ver=re.match(r"^(\d+)\.(\d+)",out.decode("utf8","replace").strip())
+    return proc.returncode==0 and bool(ver and tuple(map(int,ver.groups()))>=(0,13))
+
+async def ensure_ltx_gguf(py,env):
+    if await gguf_dependency_ok(py,env):return
+    proc=await asyncio.create_subprocess_exec(str(py),"-s","-m","pip","install","--no-deps","--only-binary=:all:","gguf==0.19.0",stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT,creationflags=CREATE_NO_WINDOW,env=env,cwd=tempfile.gettempdir())
+    try:out,_=await asyncio.wait_for(proc.communicate(),180)
+    except asyncio.TimeoutError:
+        proc.kill();await proc.wait();raise RuntimeError("Установка gguf заняла слишком много времени. Проверьте интернет и повторите.")
+    if proc.returncode or not await gguf_dependency_ok(py,env):
+        raise RuntimeError("Не удалось установить gguf==0.19.0. Python и PyTorch не обновлялись. "+out.decode("utf8","replace")[-300:])
 
 def disable_duplicate_packs(nodes_dir):
     """Two copies of one node pack (the app's folder and, say, «ComfyUI-KJNodes-main» from a manual download) register the same ComfyUI route:

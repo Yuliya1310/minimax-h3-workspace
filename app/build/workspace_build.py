@@ -19,7 +19,7 @@ EXE = "MinimaxH3Workspace.exe"
 LIVE = BUILD / "dist" / Path(EXE).stem
 INSTALLER = "Minimax.H3.Workspace-Setup.exe"
 MANIFEST = WORK / "local-workspace.json"
-REQUIRED = {EXE, "_internal/ui/index.html", "_internal/bin/ffmpeg.exe"}
+REQUIRED = {EXE, "_internal/ui/index.html", "_internal/bin/ffmpeg.exe", "_internal/graphsltx/first_last.json", "_internal/graphsltx/ingredients.json"}
 
 
 def sha256(path):

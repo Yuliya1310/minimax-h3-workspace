@@ -1,3 +1,3 @@
 """The version of this build. Keep it equal to AppVersion in build/h3studio.iss and to the tag of the GitHub release."""
 
-APP_VERSION = "2.9"
+APP_VERSION = "3.0"
